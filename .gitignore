@@ -1,0 +1,27 @@
+# Built apps: too big for the repository, published as Release downloads instead
+/app/
+/android/release/
+
+# Build output
+/android/app/build/
+/android/build/
+/android/.gradle/
+/android/.kotlin/
+/android/local.properties
+
+# Android signing key and its passwords: never publish these
+/android/keystore/
+/android/keystore.properties
+*.jks
+*.keystore
+
+# The old Python version and the Python icon generator stay on this PC only
+/musichub/
+/old-python/
+/tools/make_icon.py
+
+# Python / Windows clutter
+__pycache__/
+*.pyc
+*.lnk
+Thumbs.db

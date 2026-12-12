@@ -1,0 +1,363 @@
+package com.musichub.app.playback
+
+import android.content.ComponentName
+import android.content.Context
+import android.net.Uri
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.musichub.app.core.Candidate
+import com.musichub.app.core.RadioBrain
+import com.musichub.app.core.Recommend
+import com.musichub.app.core.Song
+import com.musichub.app.core.Taste
+import com.musichub.app.core.Track
+import com.musichub.app.data.Engine
+import com.musichub.app.data.Graph
+import com.musichub.app.data.LibTrack
+import com.musichub.app.data.SavedFile
+import com.musichub.app.data.TempFile
+import com.musichub.app.data.TempStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Collections
+
+/** A song the radio queued: from your library, or downloaded to the temp folder. */
+data class RadioItem(val mediaId: String, val track: Track, val lib: LibTrack?, val temp: TempFile?,
+                     val kept: SavedFile? = null,
+                     val format: String = "", val bitrate: String = "") {   // how the temp copy was made
+    val canKeep get() = temp != null && kept == null
+}
+
+data class RadioUi(
+    val active: Boolean = false,
+    val loading: Track? = null,        // the song you tapped, while it's being fetched
+    val progress: Float = 0f,
+    val status: String = "",
+    val upNext: Track? = null,         // the next song (ready or still downloading)
+    val preparingNext: Boolean = false,
+    val error: String? = null,
+)
+
+/**
+ * Instant play + the radio. Tap a song and it plays (from your library if you have it, otherwise
+ * downloaded to the temp folder); then songs in the same mood keep coming, two downloaded ahead.
+ * What it picks follows what you do: songs you finish pull their artist up, quick skips push it down.
+ */
+class Radio(context: Context, private val scope: CoroutineScope) {
+    companion object {
+        const val AHEAD = 2                 // songs downloaded ahead, so there's no silence
+        private const val SKIP_MS = 30_000L
+    }
+
+    private val app = context.applicationContext
+    private val brain by lazy { RadioBrain(Graph.search) }
+    val taste = Taste()                     // learned across the whole app session
+
+    private val _ui = MutableStateFlow(RadioUi())
+    val ui: StateFlow<RadioUi> = _ui
+    private val _items = MutableStateFlow<Map<String, RadioItem>>(emptyMap())
+    val items: StateFlow<Map<String, RadioItem>> = _items
+
+    private var controller: MediaController? = null
+    private var sessionId = 0
+    private var session: Job? = null
+    private var filler: Job? = null
+    private var ticker: Job? = null
+    private val processes = Collections.synchronizedSet(HashSet<String>())
+
+    // this listening session
+    private var anchor: Track? = null                  // the song whose mood we follow
+    private var pool: List<Candidate> = emptyList()
+    private var poolArtist = ""
+    private val exclude = HashSet<Pair<String, String>>()
+    private val recentArtists = ArrayList<String>()   // played + queued, oldest first
+    private var currentId: String? = null
+    private var currentIndex = 0
+    private var lastPos = 0L
+
+    val active get() = _ui.value.active
+
+    private val listener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = onTransition(mediaItem, reason)
+    }
+
+    // ---------------------------------------------------------------------------------- control
+    /** "Playing from" label for the radio's own picks, e.g. "Radio › Dynamite" or "Home › Daily Mix 1". */
+    private var radioLabel = "Radio"
+
+    /** Play [track] now and start a radio from it. [from]: where you tapped it (e.g. "Search › “bts”");
+     *  [label]: the label for the radio's picks (default "Radio › <this song>"). */
+    fun start(track: Track, from: String? = null, label: String? = null) {
+        stop()
+        val id = ++sessionId
+        radioLabel = label ?: "Radio${MediaItems.SEP}${track.title}"
+        val firstLabel = from ?: radioLabel
+        taste.chose(track.artist)
+        anchor = track
+        pool = emptyList(); poolArtist = ""
+        exclude.clear(); recentArtists.clear(); userQueued.clear()
+        exclude += key(track.artist, track.title)
+        _ui.value = RadioUi(active = true, loading = track, status = "Getting “${track.title}”…")
+        session = scope.launch(Dispatchers.Main) {
+            try {
+                val item = prepare(track) { p, msg ->
+                    if (id == sessionId) _ui.update { it.copy(progress = p, status = msg) }
+                }
+                if (id != sessionId) return@launch
+                val c = controller()
+                c.shuffleModeEnabled = false
+                c.setMediaItems(listOf(mediaItem(item, firstLabel)), 0, 0)
+                c.prepare(); c.play()
+                currentId = item.mediaId; currentIndex = 0; lastPos = 0
+                recentArtists += track.artist
+                _ui.update { it.copy(loading = null, progress = 0f, status = "") }
+                startTicker(id)
+                fillAhead(id)          // start downloading the next song right away
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (id == sessionId) _ui.value = RadioUi(error = friendly(e))
+            }
+        }
+    }
+
+    /** End the radio (e.g. you started a playlist or the library). Doesn't stop the music. */
+    fun stop() {
+        sessionId++
+        session?.cancel(); filler?.cancel(); ticker?.cancel()
+        synchronized(processes) { processes.forEach { Engine.cancel(it) }; processes.clear() }
+        if (_ui.value != RadioUi()) _ui.value = RadioUi()
+        controller?.let { c ->
+            controller = null
+            scope.launch(Dispatchers.Main) { c.removeListener(listener); c.release() }
+        }
+    }
+
+    fun dismissError() { if (_ui.value.error != null) _ui.value = RadioUi() }
+
+    // ---------------------------------------------------------------------------------- queue
+    private val userQueued = HashSet<String>()
+    private val _notices = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val notices: kotlinx.coroutines.flow.SharedFlow<String> = _notices
+
+    /** Add to queue: after the current song and anything you queued before (ahead of the radio's picks). */
+    fun enqueue(track: Track) {
+        scope.launch(Dispatchers.Main) {
+            val c = controller()
+            if (c.mediaItemCount == 0) { start(track); return@launch }
+            val owned = Graph.findInLibrary(track.artist, track.title)
+            if (owned == null) _notices.tryEmit("Getting “${track.title}” for your queue…")
+            try {
+                val item = prepare(track) { _, _ -> }
+                insertQueued(c, item)
+                _notices.tryEmit("Added “${track.title}” to the queue")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Throwable) { _notices.tryEmit("Couldn't add “${track.title}”: ${friendly(e)}") }
+        }
+    }
+
+    fun enqueueLibrary(lib: LibTrack) {
+        scope.launch(Dispatchers.Main) {
+            val track = Track(title = lib.title, artist = lib.artist, album = lib.album, duration = lib.durationMs / 1000.0,
+                category = lib.category, subcategory = lib.subcategory, source = "Library")
+            val item = RadioItem(lib.uri, track, lib, null).also { reg(it) }
+            val c = controller()
+            if (c.mediaItemCount == 0) { c.setMediaItems(listOf(mediaItem(item, "Queue"))); c.prepare(); c.play() }
+            else insertQueued(c, item)
+            _notices.tryEmit("Added “${lib.title}” to the queue")
+        }
+    }
+
+    private fun insertQueued(c: MediaController, item: RadioItem) {
+        var i = c.currentMediaItemIndex + 1
+        while (i < c.mediaItemCount && c.getMediaItemAt(i).mediaId in userQueued) i++
+        c.addMediaItem(i.coerceAtMost(c.mediaItemCount), mediaItem(item, "Queue"))
+        userQueued += item.mediaId
+        if (c.playbackState == Player.STATE_ENDED) { c.seekTo(i, 0); c.play() }
+        refreshUpNext()
+    }
+
+    /** Daily mix / artist radio: start from [first] and lean towards these artists. */
+    fun startSeeded(first: Track, artists: List<String>, label: String) {
+        start(first, label, label)
+        artists.drop(1).forEach { taste.listened(it); taste.listened(it) }   // a gentle nudge, not a takeover
+    }
+
+    /** Quick download: copy a temp song into your MusicHub folder (phone or cloud). */
+    suspend fun keep(mediaId: String, toCloud: Boolean): SavedFile {
+        val item = _items.value[mediaId] ?: throw IllegalStateException("This song isn't from the temp folder.")
+        item.kept?.let { return it }
+        val temp = item.temp ?: throw IllegalStateException("This song is already in your library.")
+        val saved = withContext(Dispatchers.IO) { Graph.downloader.keep(temp, item.track, toCloud, Graph.settings.value) }
+        _items.update { it + (mediaId to item.copy(kept = saved)) }
+        return saved
+    }
+
+    /** Called when the temp folder is emptied. */
+    fun forgetTemp() = _items.update { m -> m.filterValues { it.temp == null } }
+
+    /** A temp song was saved to the library some other way (download options). */
+    fun markKept(mediaId: String, saved: SavedFile) =
+        _items.update { m -> m[mediaId]?.let { m + (mediaId to it.copy(kept = saved)) } ?: m }
+
+    // ---------------------------------------------------------------------------------- internals
+    private suspend fun controller(): MediaController {
+        controller?.let { return it }
+        val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
+        val c = MediaController.Builder(app, token).buildAsync().await()
+        c.addListener(listener)
+        controller = c
+        return c
+    }
+
+    private fun key(artist: String, title: String) = Recommend.artistKey(artist) to Recommend.titleKey(title)
+
+    private fun mediaItem(item: RadioItem, context: String): MediaItem =
+        item.lib?.let { MediaItems.library(app, it, context) }
+            ?: MediaItems.temp(app, item.mediaId, Uri.parse(item.mediaId), item.track, context)
+
+    /** Library copy if you have it; otherwise download to the temp folder with your default format. */
+    private suspend fun prepare(track: Track, progress: (Float, String) -> Unit): RadioItem = withContext(Dispatchers.IO) {
+        Graph.findInLibrary(track.artist, track.title)?.let { lib ->
+            return@withContext RadioItem(lib.uri, track, lib, null).also { reg(it) }
+        }
+        val s = Graph.settings.value
+        val pid = "radio-${System.nanoTime()}"
+        processes += pid
+        try {
+            val file = Graph.downloader.fetch(track, s.defaultFormat, s.defaultBitrate, pid, progress)
+            try {
+                val temp = TempStore.save(app, s, file, Graph.downloader.fileName(track, file.extension))
+                RadioItem(temp.uri.toString(), track, null, temp, format = s.defaultFormat, bitrate = s.defaultBitrate)
+                    .also { reg(it) }
+            } finally {
+                file.parentFile?.deleteRecursively()
+            }
+        } finally {
+            processes -= pid
+        }
+    }
+
+    private fun reg(item: RadioItem) = _items.update { it + (item.mediaId to item) }
+
+    private fun startTicker(id: Int) {
+        ticker?.cancel()
+        ticker = scope.launch(Dispatchers.Main) {
+            while (id == sessionId) {
+                controller?.let { lastPos = it.currentPosition }
+                delay(1000)
+            }
+        }
+    }
+
+    private fun upcoming(): Int = controller?.let { it.mediaItemCount - 1 - it.currentMediaItemIndex } ?: 0
+
+    /** Keep [AHEAD] songs ready after the current one. */
+    private fun fillAhead(id: Int) {
+        if (filler?.isActive == true) return
+        filler = scope.launch(Dispatchers.Main) {
+            var failures = 0
+            while (id == sessionId && upcoming() < AHEAD && failures < 4) {
+                val next = withContext(Dispatchers.IO) { runCatching { chooseNext() }.getOrNull() }
+                if (next == null) {
+                    if (upcoming() == 0) _ui.update { it.copy(status = "No more songs found for this radio.") }
+                    break
+                }
+                exclude += key(next.artist, next.title)
+                recentArtists += next.artist
+                _ui.update { it.copy(preparingNext = true, upNext = it.upNext ?: next) }
+                try {
+                    val item = prepare(next) { _, _ -> }
+                    if (id != sessionId) break
+                    val c = controller()
+                    c.addMediaItem(mediaItem(item, radioLabel))
+                    // the queue ran dry while this was downloading: carry on now
+                    if (c.playbackState == Player.STATE_ENDED || (c.playbackState == Player.STATE_IDLE && upcoming() == 1)) {
+                        c.seekTo(c.mediaItemCount - 1, 0); c.prepare(); c.play()
+                    }
+                    failures = 0
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    failures++
+                    recentArtists.removeAt(recentArtists.lastIndex)
+                }
+                refreshUpNext()
+            }
+            if (id == sessionId) { _ui.update { it.copy(preparingNext = false) }; refreshUpNext() }
+        }
+    }
+
+    private fun refreshUpNext() {
+        val c = controller ?: return
+        val i = c.currentMediaItemIndex + 1
+        val next = if (i < c.mediaItemCount) _items.value[c.getMediaItemAt(i).mediaId]?.track else null
+        _ui.update { it.copy(upNext = next ?: if (it.preparingNext) it.upNext else null) }
+    }
+
+    /** Pick the next song in the current mood (runs on a background thread). */
+    private fun chooseNext(): Track? {
+        val a = anchor ?: return null
+        val anchorKey = Recommend.artistKey(a.artist)
+        // follow the mood: rebuild the pool from the latest liked artist, keeping the old picks as backup
+        if (anchorKey != poolArtist || pool.count { it.key !in exclude } < 8) {
+            val fresh = brain.pool(a.artist)
+            val seen = HashSet<Pair<String, String>>()
+            pool = (fresh + pool).filter { seen.add(it.key) }.take(160)
+            poolArtist = anchorKey
+        }
+        val topArtists = Recommend.topArtists(Graph.library.map { Song(it.artist, it.title, it.category, it.subcategory, it.added) })
+            .map { Recommend.artistKey(it.name) }.toSet()
+        val pick = brain.pick(pool, taste, recentArtists.reversed(), exclude, topArtists) {
+            Graph.findInLibrary(it.artist, it.title) != null
+        } ?: return null
+        Graph.findInLibrary(pick.artist, pick.title)?.let { lib ->
+            return Track(title = lib.title, artist = lib.artist, album = lib.album, duration = lib.durationMs / 1000.0,
+                category = lib.category, subcategory = lib.subcategory, source = "Library")
+        }
+        return brain.toTrack(pick, a.genre)
+    }
+
+    /** Learn from what you just did with the previous song, then top up the queue. */
+    private fun onTransition(mediaItem: MediaItem?, reason: Int) {
+        if (!active) return
+        val c = controller ?: return
+        val prev = currentId?.let { _items.value[it] }
+        val prevIndex = currentIndex
+        val listenedMs = lastPos
+        currentId = mediaItem?.mediaId
+        currentIndex = c.currentMediaItemIndex
+        lastPos = 0
+        // (a library song you added with "Play next" isn't ours: we just don't learn from it)
+        if (prev != null && reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+            val artist = prev.track.artist
+            when {
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO -> { taste.finished(artist); anchor = prev.track }
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && currentIndex > prevIndex ->
+                    if (listenedMs < SKIP_MS) taste.skipped(artist) else { taste.listened(artist); anchor = prev.track }
+            }
+        }
+        refreshUpNext()
+        fillAhead(sessionId)
+    }
+
+    private fun friendly(e: Throwable): String {
+        if (e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.SocketTimeoutException)
+            return "Couldn't connect. Check your internet connection and try again."
+        val msg = (e.message ?: "").replace(Regex("\u001B\\[[0-9;]*m"), "")
+            .lines().map { it.trim() }.lastOrNull { it.startsWith("ERROR:") }?.removePrefix("ERROR:")?.trim()
+            ?: e.message?.lines()?.firstOrNull()?.trim()
+        return msg?.takeIf { it.isNotEmpty() }?.take(300) ?: e.javaClass.simpleName
+    }
+}
