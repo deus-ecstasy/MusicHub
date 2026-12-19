@@ -1,6 +1,6 @@
 // Instant play + the radio. Port of Radio.kt: tap a song and it plays (from your library if you
 // have it, otherwise downloaded to the temp folder), then songs in the same mood keep coming,
-// two downloaded ahead. Finishes pull an artist up, quick skips push it down.
+// 1–5 downloaded ahead (Settings › Temp folder). Finishes pull an artist up, quick skips push it down.
 #pragma once
 
 #include "async.h"
@@ -11,6 +11,7 @@
 
 #include <QHash>
 #include <QObject>
+#include <algorithm>
 #include <optional>
 
 struct RadioItem {
@@ -29,7 +30,6 @@ class Radio : public QObject {
     Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap items READ itemsMap NOTIFY itemsChanged)
 public:
-    static constexpr int AHEAD = 2;
     Radio(Settings* settings, Player* player, std::function<QList<LibTrack>()> library, QObject* parent = nullptr);
 
     QVariantMap state() const;
@@ -55,6 +55,8 @@ private:
     QueueItem queueItem(const RadioItem& item, const QString& context) const;
     void reg(const RadioItem& item);
     void fillAhead(int session);
+    /** Songs to keep ready after the current one (setting "radio_ahead", 1–5). */
+    int ahead() const { const int n = settings_->get("radio_ahead").toInt(); return n < 1 ? 2 : std::min(n, 5); }
     int upcoming() const { return player_->count() - 1 - player_->currentIndex(); }
     void onTransition(const QString& prevId, const QString& newId, int reason, qint64 prevPos, int prevIndex, int newIndex);
     void insertQueued(const RadioItem& item);

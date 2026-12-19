@@ -144,6 +144,19 @@ ScrollView {
                 Hint { text: "In " + page.temp.dir + "  –  " + page.temp.count + " song" + (page.temp.count === 1 ? "" : "s") + ", " + page.temp.mb.toFixed(1) + " MB" }
                 Pill { small: true; text: "Empty now"; onClicked: { app.clearTemp(); page.temp = app.tempStats() } }
             }
+            Text { text: "Songs downloaded ahead"; color: Theme.text; Layout.topMargin: 6 }
+            Segments { options: [["1", "1"], ["2", "2"], ["3", "3"], ["4", "4"], ["5", "5"]]
+                       value: String(page.s.radio_ahead || 2)
+                       onPicked: (k) => app.setSetting("radio_ahead", parseInt(k)) }
+            Hint {
+                // rough size of a 3½-minute song in the default format
+                readonly property int perSong: page.s.default_format === "flac" ? 25 : page.s.default_format === "wav" ? 37
+                                               : Math.max(1, Math.floor(parseInt(page.s.default_bitrate || "320") * 210 / 8 / 1024))
+                readonly property int count: page.s.radio_ahead || 2
+                text: "The radio keeps this many songs ready after the one playing. More means you can skip quickly without waiting, "
+                      + "but uses more space: about " + (perSong * count) + " MB (~" + perSong + " MB a song in "
+                      + (page.s.default_format || "mp3").toUpperCase() + ")."
+            }
         }
 
         Section {
@@ -166,7 +179,7 @@ ScrollView {
 
         Section {
             title: "About"
-            Text { text: "MusicHub 2.0 for Windows  •  C++ / Qt"; color: Theme.text }
+            Text { text: "MusicHub 2.1 for Windows  •  C++ / Qt"; color: Theme.text }
             Hint { text: "Keyboard: Space = play/pause, Ctrl+→ / Ctrl+← = next / previous, Ctrl+F = search, Esc = back. Your keyboard's media keys work too, even when MusicHub is in the background." }
             Hint { text: "Only download music you have the right to download." }
         }

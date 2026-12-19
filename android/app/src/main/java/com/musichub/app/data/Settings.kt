@@ -17,6 +17,13 @@ val AUDIO_FORMATS = listOf(
 val BITRATES = listOf("320", "256", "192", "128")
 fun audioFormat(key: String) = AUDIO_FORMATS.firstOrNull { it.key == key } ?: AUDIO_FORMATS[0]
 
+/** Rough size of a 3½-minute song in this format, for the "songs downloaded ahead" hint. */
+fun estimatedSongMb(format: String, bitrate: String): Int = when (format) {
+    "flac" -> 25
+    "wav" -> 37
+    else -> ((bitrate.toIntOrNull() ?: 320) * 210 / 8 / 1024.0).toInt().coerceAtLeast(1)
+}
+
 data class SettingsValues(
     val cloudTree: String = "",            // SAF tree URI of the cloud folder ("" = not set up)
     val cloudName: String = "",            // shown to the user, e.g. "OneDrive › Music"
@@ -27,6 +34,7 @@ data class SettingsValues(
     val previewSeconds: Int = 30,
     val autoplayPreview: Boolean = true,   // (old confirm screen; no longer used)
     val tempLocation: String = "phone",    // phone | cloud – where instantly played songs are downloaded
+    val radioAhead: Int = 2,               // songs the radio keeps downloaded ahead (1–5)
     val volume: Float = 1f,
     val theme: String = "dark",            // dark | light | system
 ) {
@@ -49,6 +57,7 @@ class Settings(ctx: Context) {
         previewSeconds = p.getInt("preview_seconds", 30),
         autoplayPreview = p.getBoolean("autoplay_preview", true),
         tempLocation = p.getString("temp_location", "phone")!!,
+        radioAhead = p.getInt("radio_ahead", 2).coerceIn(1, 5),
         volume = p.getFloat("volume", 1f),
         theme = p.getString("theme", "dark")!!,
     )
@@ -63,6 +72,7 @@ class Settings(ctx: Context) {
             .putInt("preview_seconds", v.previewSeconds).putFloat("volume", v.volume)
             .putBoolean("autoplay_preview", v.autoplayPreview)
             .putString("temp_location", v.tempLocation)
+            .putInt("radio_ahead", v.radioAhead.coerceIn(1, 5))
             .putString("theme", v.theme)
             .apply()
         _flow.value = v

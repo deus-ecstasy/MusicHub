@@ -15,7 +15,8 @@ playback and lock-screen controls.
   within 30 seconds pushes it down, and the mood follows the latest song you liked.
 - Variety: never the same artist twice in a row; your favourite comes back every other
   song or so. Your library's top artists get a small boost.
-- It keeps the next 2 songs downloaded ahead, so there's no silence between songs.
+- It keeps the next songs downloaded ahead (1–5, set in Settings › Temp folder; 2 by default), so there's
+  no silence between songs and quick skips don't leave you waiting. More songs ahead use more space.
 - If a pick is already in your MusicHub folder, it plays that copy (no download).
 
 Playing your Library or a playlist works as before (no radio).

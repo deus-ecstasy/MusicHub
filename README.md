@@ -24,8 +24,9 @@ Start menu and on the taskbar (the icon is kept in `%APPDATA%\MusicHub`, so it s
   An exact match for what you typed is shown first as the **Top result**, followed by related songs.
   **Recent searches** are listed under the search box.
 * **Click a song and it plays.** It downloads into a temp folder with your default format, then plays.
-* **Radio:** after that, MusicHub keeps picking songs in the same mood and downloads the next two in
-  advance so there's no gap. Songs you finish count for more; songs you skip in the first 30 seconds
+* **Radio:** after that, MusicHub keeps picking songs in the same mood and downloads the next ones in
+  advance so there's no gap: 1–5 songs (Settings › Temp folder, 2 by default). More lets you skip quickly
+  without waiting, but takes more space. Songs you finish count for more; songs you skip in the first 30 seconds
   count against that artist. If a pick is already in your library, it plays your copy instead.
 * **Quick download** (in the player) keeps the playing song in your library, using
   Settings › *Quick download saves to* (This PC, Cloud, or Ask).

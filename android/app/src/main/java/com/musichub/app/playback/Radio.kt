@@ -51,14 +51,20 @@ data class RadioUi(
 
 /**
  * Instant play + the radio. Tap a song and it plays (from your library if you have it, otherwise
- * downloaded to the temp folder); then songs in the same mood keep coming, two downloaded ahead.
- * What it picks follows what you do: songs you finish pull their artist up, quick skips push it down.
+ * downloaded to the temp folder); then songs in the same mood keep coming, 1–5 downloaded ahead
+ * (Settings › Temp folder). What it picks follows what you do: songs you finish pull their artist up,
+ * quick skips push it down.
  */
 class Radio(context: Context, private val scope: CoroutineScope) {
     companion object {
-        const val AHEAD = 2                 // songs downloaded ahead, so there's no silence
         private const val SKIP_MS = 30_000L
     }
+
+    /** Songs to keep ready after the current one, so skipping doesn't leave you waiting. */
+    private fun ahead() = Graph.settings.value.radioAhead.coerceIn(1, 5)
+
+    /** The "songs downloaded ahead" setting changed: top up straight away if it went up. */
+    fun aheadChanged() { if (active) fillAhead(sessionId) }
 
     private val app = context.applicationContext
     private val brain by lazy { RadioBrain(Graph.search) }
@@ -263,17 +269,20 @@ class Radio(context: Context, private val scope: CoroutineScope) {
 
     private fun upcoming(): Int = controller?.let { it.mediaItemCount - 1 - it.currentMediaItemIndex } ?: 0
 
-    /** Keep [AHEAD] songs ready after the current one. */
+    /** Keep [ahead] songs ready after the current one (one download at a time). */
     private fun fillAhead(id: Int) {
         if (filler?.isActive == true) return
         filler = scope.launch(Dispatchers.Main) {
             var failures = 0
-            while (id == sessionId && upcoming() < AHEAD && failures < 4) {
-                val next = withContext(Dispatchers.IO) { runCatching { chooseNext() }.getOrNull() }
-                if (next == null) {
+            while (id == sessionId && upcoming() < ahead() && failures < 4) {
+                val choice = withContext(Dispatchers.IO) { runCatching { chooseNext() }.getOrNull() }
+                if (choice == null) {
                     if (upcoming() == 0) _ui.update { it.copy(status = "No more songs found for this radio.") }
                     break
                 }
+                exclude += choice.seen
+                val next = choice.track
+                if (next == null) { failures++; continue }     // only repeats this time: they're excluded now, try again
                 exclude += key(next.artist, next.title)
                 recentArtists += next.artist
                 _ui.update { it.copy(preparingNext = true, upNext = it.upNext ?: next) }
@@ -306,8 +315,12 @@ class Radio(context: Context, private val scope: CoroutineScope) {
         _ui.update { it.copy(upNext = next ?: if (it.preparingNext) it.upNext else null) }
     }
 
+    /** A radio pick, plus every catalogue entry it looked at (so none of them comes back as a repeat).
+     *  [track] is null when every pick turned out to be a song already played or queued. */
+    private class Choice(val track: Track?, val seen: List<Pair<String, String>>)
+
     /** Pick the next song in the current mood (runs on a background thread). */
-    private fun chooseNext(): Track? {
+    private fun chooseNext(): Choice? {
         val a = anchor ?: return null
         val anchorKey = Recommend.artistKey(a.artist)
         // follow the mood: rebuild the pool from the latest liked artist, keeping the old picks as backup
@@ -319,14 +332,23 @@ class Radio(context: Context, private val scope: CoroutineScope) {
         }
         val topArtists = Recommend.topArtists(Graph.library.map { Song(it.artist, it.title, it.category, it.subcategory, it.added) })
             .map { Recommend.artistKey(it.name) }.toSet()
-        val pick = brain.pick(pool, taste, recentArtists.reversed(), exclude, topArtists) {
-            Graph.findInLibrary(it.artist, it.title) != null
-        } ?: return null
-        Graph.findInLibrary(pick.artist, pick.title)?.let { lib ->
-            return Track(title = lib.title, artist = lib.artist, album = lib.album, duration = lib.durationMs / 1000.0,
-                category = lib.category, subcategory = lib.subcategory, source = "Library")
+        // The same song can be listed under different artist names ("JAY-Z" / "Kanye West & JAY-Z"),
+        // so also check the song it resolves to, not just the catalogue entry.
+        val played = HashSet(exclude)          // already played or queued
+        val skip = HashSet(played)
+        val seen = ArrayList<Pair<String, String>>()
+        repeat(6) {
+            val pick = brain.pick(pool, taste, recentArtists.reversed(), skip, topArtists) {
+                Graph.findInLibrary(it.artist, it.title) != null
+            } ?: return if (seen.isEmpty()) null else Choice(null, seen)
+            seen += pick.key; skip += pick.key
+            val track = Graph.findInLibrary(pick.artist, pick.title)?.let { lib ->
+                Track(title = lib.title, artist = lib.artist, album = lib.album, duration = lib.durationMs / 1000.0,
+                    category = lib.category, subcategory = lib.subcategory, source = "Library")
+            } ?: brain.toTrack(pick, a.genre)
+            if (key(track.artist, track.title) !in played) return Choice(track, seen)
         }
-        return brain.toTrack(pick, a.genre)
+        return Choice(null, seen)
     }
 
     /** Learn from what you just did with the previous song, then top up the queue. */

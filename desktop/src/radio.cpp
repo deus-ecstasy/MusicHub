@@ -34,6 +34,8 @@ RadioItem prepare(Track track, const Snapshot& s, const CancelToken& cancel, con
 Radio::Radio(Settings* settings, Player* player, std::function<QList<LibTrack>()> library, QObject* parent)
     : QObject(parent), settings_(settings), player_(player), library_(std::move(library)) {
     connect(player_, &Player::transitioned, this, &Radio::onTransition);
+    // "songs downloaded ahead" went up: top up straight away
+    connect(settings_, &Settings::changed, this, [this](const QString& key) { if (key == "radio_ahead") fillAhead(session_); });
 }
 
 QVariantMap Radio::state() const {
@@ -122,7 +124,7 @@ void Radio::stop() {
 }
 
 void Radio::fillAhead(int session) {
-    if (session != session_ || !active_ || filling_ || upcoming() >= AHEAD || failures_ >= 4) return;
+    if (session != session_ || !active_ || filling_ || upcoming() >= ahead() || failures_ >= 4) return;
     filling_ = true;
     setState([&] { preparingNext_ = true; });
     // what the picking needs, copied for the worker thread
@@ -131,7 +133,8 @@ void Radio::fillAhead(int session) {
     QStringList recent = recentArtists_; std::reverse(recent.begin(), recent.end());
     QList<Song> songs;
     for (const auto& l : snap.library) songs.append({l.artist, l.title, l.category, l.subcategory, l.added, l.path});
-    struct Job { QList<Candidate> pool; QString poolArtist; std::optional<Track> pick; std::optional<RadioItem> item; QString error; };
+    struct Job { QList<Candidate> pool; QString poolArtist; std::optional<Track> pick; std::optional<RadioItem> item; QString error;
+                 QStringList seen; };   // every catalogue entry looked at, so none comes back as a repeat
     const QList<Candidate> pool = pool_; const QString poolArtist = poolArtist_; const QSet<QString> exclude = exclude_;
     const Track anchor = anchor_; const Taste taste = taste_; const CancelToken cancel = cancel_;
     runAsync(this, [=]() -> Job {
@@ -147,14 +150,22 @@ void Radio::fillAhead(int session) {
             }
             QSet<QString> top; for (const auto& a : Recommend::topArtists(songs)) top.insert(Recommend::artistKey(a.name));
             RadioBrain brain;
-            auto pick = brain.pick(j.pool, taste, recent, exclude, top,
-                                   [&](const Candidate& c) { return Library::find(snap.library, c.artist, c.title).has_value(); });
-            if (!pick) return j;
-            if (auto lib = Library::find(snap.library, pick->artist, pick->title)) {
-                Track t; t.title = lib->title; t.artist = lib->artist; t.album = lib->album; t.duration = lib->durationMs / 1000.0;
-                t.category = lib->category; t.subcategory = lib->subcategory; t.source = "Library";
-                j.pick = t;
-            } else j.pick = brain.toTrack(Search(), *pick, anchor.genre);
+            // The same song can be listed under different artist names ("JAY-Z" / "Kanye West & JAY-Z"),
+            // so also check the song it resolves to, not just the catalogue entry.
+            QSet<QString> skip = exclude;
+            for (int tries = 0; tries < 6 && !j.pick; ++tries) {
+                auto pick = brain.pick(j.pool, taste, recent, skip, top,
+                                       [&](const Candidate& c) { return Library::find(snap.library, c.artist, c.title).has_value(); });
+                if (!pick) break;
+                j.seen << pick->key(); skip.insert(pick->key());
+                Track t;
+                if (auto lib = Library::find(snap.library, pick->artist, pick->title)) {
+                    t.title = lib->title; t.artist = lib->artist; t.album = lib->album; t.duration = lib->durationMs / 1000.0;
+                    t.category = lib->category; t.subcategory = lib->subcategory; t.source = "Library";
+                } else t = brain.toTrack(Search(), *pick, anchor.genre);
+                if (!exclude.contains(keyOf(t.artist, t.title))) j.pick = t;   // not already played or queued
+            }
+            if (!j.pick) { if (!j.seen.isEmpty()) j.error = "only repeats"; return j; }   // repeats: excluded now, try again
             j.item = prepare(*j.pick, snap, cancel, {});
         } catch (const CancelledError&) { j.error = "cancelled"; }
           catch (const std::exception& e) { j.error = friendlyError(e); }
@@ -165,6 +176,7 @@ void Radio::fillAhead(int session) {
                           << (j.item ? "ready" : "not ready") << j.error;
         if (session != session_ || !active_) return;
         pool_ = j.pool; poolArtist_ = j.poolArtist;
+        for (const auto& k : j.seen) exclude_.insert(k);
         if (j.pick) { exclude_.insert(keyOf(j.pick->artist, j.pick->title)); }
         if (!j.pick && j.error.isEmpty()) {          // nothing left to pick
             setState([&] { preparingNext_ = false; if (upcoming() == 0) status_ = "No more songs found for this radio."; });

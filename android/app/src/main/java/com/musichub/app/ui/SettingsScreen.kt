@@ -46,6 +46,7 @@ import com.musichub.app.data.BITRATES
 import com.musichub.app.data.Engine
 import com.musichub.app.data.TempStore
 import com.musichub.app.data.audioFormat
+import com.musichub.app.data.estimatedSongMb
 import com.musichub.app.ui.theme.LocalExtra
 import com.musichub.app.ui.theme.MhIcons
 
@@ -160,6 +161,15 @@ fun SettingsScreen(vm: AppViewModel) {
             }
             Hint(if (TempStore.useCloud(s)) "In “${TempStore.CLOUD_FOLDER}” next to your MusicHub folder in ${s.cloudName}."
                  else "In MusicHub's own app storage (other music apps don't list it).")
+            Text("Songs downloaded ahead", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
+            Segments((1..5).map { "$it" to "$it" }, "${s.radioAhead}") { n ->
+                vm.settings.update { it.copy(radioAhead = n.toInt()) }
+                vm.radio.aheadChanged()
+            }
+            val mb = estimatedSongMb(s.defaultFormat, s.defaultBitrate)
+            Hint("The radio keeps this many songs ready after the one playing. More means you can skip quickly " +
+                 "without waiting, but uses more space: about ${mb * s.radioAhead} MB " +
+                 "(~$mb MB a song in ${s.defaultFormat.uppercase()}).")
             var stats by remember { mutableStateOf(vm.tempStats()) }
             var clearing by remember { mutableStateOf(false) }
             Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {

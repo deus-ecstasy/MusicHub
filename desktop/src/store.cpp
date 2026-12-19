@@ -55,7 +55,7 @@ Settings::Settings(QObject* parent) : QObject(parent) {
     data_ = {{"local_folder", QStandardPaths::writableLocation(QStandardPaths::MusicLocation) + "/MusicHub"},
              {"cloud_service", ""}, {"cloud_folder", ""}, {"cloud_subfolder", "MusicHub"},
              {"default_destination", "ask"}, {"default_format", "mp3"}, {"default_bitrate", "320"},
-             {"volume", 0.7}, {"appearance", "dark"}, {"temp_location", "pc"}};
+             {"volume", 0.7}, {"appearance", "dark"}, {"temp_location", "pc"}, {"radio_ahead", 2}};
     const QVariantMap stored = readJson(Paths::roaming() + "/settings.json").toVariantMap();
     for (auto it = stored.begin(); it != stored.end(); ++it) data_.insert(it.key(), it.value());
 }

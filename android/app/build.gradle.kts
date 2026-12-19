@@ -21,8 +21,8 @@ android {
         applicationId = "com.musichub.app"
         minSdk = 29          // Android 10+: scoped storage with RELATIVE_PATH folders
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.4.1"
+        versionCode = 9
+        versionName = "1.5"
         ndk {
             // phones; yt-dlp/python/ffmpeg native binaries are large, so skip emulator ABIs
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
