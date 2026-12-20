@@ -179,7 +179,7 @@ ScrollView {
 
         Section {
             title: "About"
-            Text { text: "MusicHub 2.1 for Windows  •  C++ / Qt"; color: Theme.text }
+            Text { text: "MusicHub 2.1.1 for Windows  •  C++ / Qt"; color: Theme.text }
             Hint { text: "Keyboard: Space = play/pause, Ctrl+→ / Ctrl+← = next / previous, Ctrl+F = search, Esc = back. Your keyboard's media keys work too, even when MusicHub is in the background." }
             Hint { text: "Only download music you have the right to download." }
         }

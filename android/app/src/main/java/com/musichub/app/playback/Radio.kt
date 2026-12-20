@@ -252,6 +252,7 @@ class Radio(context: Context, private val scope: CoroutineScope) {
             }
         } finally {
             processes -= pid
+            Engine.forget(pid)
         }
     }
 
@@ -276,6 +277,7 @@ class Radio(context: Context, private val scope: CoroutineScope) {
             var failures = 0
             while (id == sessionId && upcoming() < ahead() && failures < 4) {
                 val choice = withContext(Dispatchers.IO) { runCatching { chooseNext() }.getOrNull() }
+                if (id != sessionId) break                     // you started something else meanwhile
                 if (choice == null) {
                     if (upcoming() == 0) _ui.update { it.copy(status = "No more songs found for this radio.") }
                     break
@@ -299,8 +301,12 @@ class Radio(context: Context, private val scope: CoroutineScope) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
+                    // You started another song or radio: that stopped this download on purpose, and the
+                    // new radio has its own lists now, so leave them alone.
+                    if (id != sessionId) break
                     failures++
-                    recentArtists.removeAt(recentArtists.lastIndex)
+                    val i = recentArtists.lastIndexOf(next.artist)
+                    if (i >= 0) recentArtists.removeAt(i)
                 }
                 refreshUpNext()
             }

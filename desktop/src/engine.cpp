@@ -48,9 +48,15 @@ static void hideConsole(QProcess& p) {
 #endif
 }
 
-QByteArray run(const QStringList& args, const CancelToken& cancel, const std::function<void(const QString&)>& onLine,
+// The cancel token of the download running on this thread, so the searches it does (finding the
+// upload) stop with it too, not just the download step.
+static thread_local CancelToken currentDownload;
+
+QByteArray run(const QStringList& args, const CancelToken& cancelArg, const std::function<void(const QString&)>& onLine,
                int timeoutMs) {
     if (!available()) throw std::runtime_error("The download engine (yt-dlp) is missing from the tools folder.");
+    const CancelToken cancel = cancelArg ? cancelArg : currentDownload;
+    if (cancel && cancel->load()) throw CancelledError();
     QProcess p;
     hideConsole(p);
     QStringList full{"--encoding", "utf-8", "--ffmpeg-location", toolsDir(), "--no-warnings"};
@@ -126,10 +132,19 @@ QString fetch(Track& track, const QString& formatKey, const QString& bitrate, co
                                               QString::number(quintptr(&track), 16));
     QDir().mkpath(job);
     auto fail = [&](auto&& e) { QDir(job).removeRecursively(); throw e; };
+    struct Owner {                           // this thread's yt-dlp runs belong to this download until we return
+        CancelToken old;
+        explicit Owner(const CancelToken& c) : old(currentDownload) { currentDownload = c; }
+        ~Owner() { currentDownload = old; }
+    } owner(cancel);
+    const auto stopped = [&] { return cancel && cancel->load(); };
     try {
         progress(0.02, "Finding the best version…");
         Search search;
-        const QString source = search.resolveSource(track);
+        QString source;
+        try { source = search.resolveSource(track); }
+        catch (...) { if (stopped()) throw CancelledError(); throw; }   // a search we stopped isn't "no source found"
+        if (stopped()) throw CancelledError();
         track.sourceUrl = source;            // a later download of this song uses the same upload
 
         // yt-dlp downloads + converts straight from the page; MusicHub then writes the tags and the

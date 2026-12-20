@@ -67,13 +67,65 @@ object Engine : VideoBackend {
     suspend fun awaitReady() = ready.await()
     private fun awaitReadyBlocking() = runBlocking { ready.await() }
 
+    // ------------------------------------------------------------------ stopping a download
+    // A download is several yt-dlp runs (find the upload, read its page, download + convert).
+    // Each run belongs to its download, so cancelling stops the run in progress and the rest never start.
+    // Without this, a cancelled download kept going in the background and slowed down the next one.
+
+    /** Thrown inside a download that was cancelled. */
+    class DownloadCancelled : java.util.concurrent.CancellationException("Download cancelled")
+
+    private val cancelledIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val runningStep = java.util.concurrent.ConcurrentHashMap<String, String>()   // download id -> its yt-dlp run
+    private val stepOwner = ThreadLocal<String?>()
+    private val stepCounter = java.util.concurrent.atomic.AtomicLong()
+
+    fun isCancelled(id: String?) = id != null && id in cancelledIds
+    fun checkCancelled(id: String?) { if (isCancelled(id)) throw DownloadCancelled() }
+
+    /** Run [block] (on this thread) as part of download [id]: every yt-dlp run inside it stops with it. */
+    fun <T> asPartOf(id: String, block: () -> T): T {
+        val old = stepOwner.get()
+        stepOwner.set(id)
+        try {
+            return block().also { checkCancelled(id) }
+        } catch (e: Throwable) {
+            checkCancelled(id); throw e          // a search that failed because we stopped it = cancelled
+        } finally {
+            stepOwner.set(old)
+        }
+    }
+
+    /** The download is over: forget it. */
+    fun forget(id: String) { cancelledIds.remove(id); runningStep.remove(id) }
+
     fun execute(req: YoutubeDLRequest, processId: String? = null,
                 callback: ((Float, Long, String) -> Unit)? = null): YoutubeDLResponse {
         awaitReadyBlocking()
-        return YoutubeDL.getInstance().execute(req, processId, callback)
+        val owner = processId ?: stepOwner.get() ?: return YoutubeDL.getInstance().execute(req, null, callback)
+        checkCancelled(owner)
+        val step = "$owner#${stepCounter.incrementAndGet()}"     // unique per run
+        runningStep[owner] = step
+        try {
+            checkCancelled(owner)
+            return YoutubeDL.getInstance().execute(req, step, callback)
+        } catch (e: Throwable) {
+            checkCancelled(owner); throw e
+        } finally {
+            runningStep.remove(owner, step)
+        }
     }
 
-    fun cancel(processId: String) = YoutubeDL.getInstance().destroyProcessById(processId)
+    fun cancel(processId: String) {
+        cancelledIds += processId
+        // the run may be starting up right now: keep trying for a few seconds
+        kotlin.concurrent.thread(isDaemon = true, name = "cancel-$processId") {
+            repeat(12) {
+                runningStep[processId]?.let { if (YoutubeDL.getInstance().destroyProcessById(it)) return@thread }
+                Thread.sleep(250)
+            }
+        }
+    }
 
     fun json(req: YoutubeDLRequest): JSONObject {
         val out = execute(req).out

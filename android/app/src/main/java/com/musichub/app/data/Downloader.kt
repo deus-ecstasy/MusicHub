@@ -31,7 +31,11 @@ class Downloader(private val ctx: Context, private val search: Search) {
      * private work folder; delete `file.parentFile` when done with it.
      */
     fun fetch(track: Track, formatKey: String, bitrate: String, processId: String,
-              progress: (Float, String) -> Unit): File {
+              progress: (Float, String) -> Unit): File =
+        Engine.asPartOf(processId) { fetchSteps(track, formatKey, bitrate, processId, progress) }   // stops as a whole
+
+    private fun fetchSteps(track: Track, formatKey: String, bitrate: String, processId: String,
+                           progress: (Float, String) -> Unit): File {
         val fmt = audioFormat(formatKey)
         val job = File(ctx.cacheDir, "dl/${System.nanoTime()}").apply { mkdirs() }
         try {
@@ -80,8 +84,10 @@ class Downloader(private val ctx: Context, private val search: Search) {
                 }
             } catch (e: Throwable) {
                 // a failed cover embed still leaves a good audio file; anything else is a real error
-                if (output(job, fmt.ext) == null) throw e
+                // (and a stopped download may leave a half-converted one: never keep that)
+                if (e is java.util.concurrent.CancellationException || output(job, fmt.ext) == null) throw e
             }
+            Engine.checkCancelled(processId)
             val produced = output(job, fmt.ext) ?: throw IllegalStateException("Download finished but the converted file wasn't found.")
             // keep the album cover for the library/player (works for every format and the cloud folder)
             ArtStore.saveFromUrl(ctx, track.artist, track.title, track.artworkUrl)

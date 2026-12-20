@@ -73,6 +73,7 @@ class Downloads(private val scope: CoroutineScope) {
             } finally {
                 _jobs.update { l -> l.filter { it.id != id } }
                 running.remove(id)
+                Engine.forget(id)
             }
         }
     }

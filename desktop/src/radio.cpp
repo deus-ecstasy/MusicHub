@@ -171,10 +171,13 @@ void Radio::fillAhead(int session) {
           catch (const std::exception& e) { j.error = friendlyError(e); }
         return j;
     }, [this, session](const Job& j) {
-        filling_ = false;
         qInfo().noquote() << "radio: pool" << j.pool.size() << "pick" << (j.pick ? j.pick->display() : QString("-"))
                           << (j.item ? "ready" : "not ready") << j.error;
-        if (session != session_ || !active_) return;
+        // From an older radio (you started another song meanwhile): drop it. stop() already reset
+        // filling_ for that radio, and the new one may be downloading right now.
+        if (session != session_) return;
+        filling_ = false;
+        if (!active_) return;
         pool_ = j.pool; poolArtist_ = j.poolArtist;
         for (const auto& k : j.seen) exclude_.insert(k);
         if (j.pick) { exclude_.insert(keyOf(j.pick->artist, j.pick->title)); }
