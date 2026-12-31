@@ -43,51 +43,19 @@ class Downloader(private val ctx: Context, private val search: Search) {
             val source = search.resolveSource(track)
             track.sourceUrl = source        // a later download of this song uses the same upload
 
-            progress(0.06f, "Reading the song page…")
-            val info = Engine.json(YoutubeDLRequest(source).apply {
-                addOption("--no-playlist"); addOption("-f", "bestaudio/best"); addOption("-J")
-            })
-            // our metadata wins over the video's (yt-dlp's meta_* fields)
-            info.put("meta_title", track.title)
-            if (track.artist.isNotEmpty()) info.put("meta_artist", track.artist)
-            if (track.album.isNotEmpty()) info.put("meta_album", track.album)
-            info.put("meta_genre", track.genre.ifEmpty { track.subcategory })
-            if (track.year.isNotEmpty()) info.put("meta_date", track.year)
-            if (track.trackNumber > 0) info.put("meta_track", track.trackNumber.toString())
-            if (track.artworkUrl.isNotEmpty() && track.source != "YouTube") {   // album cover, not a video frame
-                info.put("thumbnails", JSONArray().put(JSONObject().put("url", track.artworkUrl).put("id", "cover")))
-                info.put("thumbnail", track.artworkUrl)
-            }
-            val infoFile = File(job, "info.json").apply { writeText(info.toString()) }
-
-            // cover embedding is supported for these without extra python modules
-            val embedArt = fmt.key in setOf("mp3", "m4a")
-            val req = YoutubeDLRequest(emptyList()).apply {
-                addOption("--load-info-json", infoFile.absolutePath)
-                addOption("-f", "bestaudio/best")
-                addOption("-x"); addOption("--audio-format", fmt.codec)
-                addOption("--audio-quality", if (fmt.lossy) "${bitrate}K" else "0")
-                addOption("-o", File(job, "audio.%(ext)s").absolutePath)
-                addOption("--embed-metadata")
-                if (embedArt) { addOption("--embed-thumbnail"); addOption("--convert-thumbnails", "jpg") }
-                addOption("--no-mtime")
-                addOption("--newline")
-            }
-            var converting = false
-            try {
-                Engine.execute(req, processId) { p, _, line ->
-                    when {
-                        line.contains("[ExtractAudio]") -> { converting = true; progress(0.9f, "Converting…") }
-                        line.contains("[Metadata]") || line.contains("[EmbedThumbnail]") -> progress(0.96f, "Adding song info…")
-                        !converting && p >= 0 -> progress(0.08f + 0.8f * (p / 100f), "Downloading… ${p.toInt()}%")
-                    }
+            // YouTube sometimes refuses a download ("403") that works when the page is read again
+            var attempt = 1
+            while (true) {
+                try {
+                    download(source, track, fmt, bitrate, processId, job, progress)
+                    break
+                } catch (e: Throwable) {
+                    if (e is java.util.concurrent.CancellationException || attempt == 3 || "Error 403" !in e.message.orEmpty()) throw e
+                    attempt++
+                    Thread.sleep(1000)
+                    Engine.checkCancelled(processId)
                 }
-            } catch (e: Throwable) {
-                // a failed cover embed still leaves a good audio file; anything else is a real error
-                // (and a stopped download may leave a half-converted one: never keep that)
-                if (e is java.util.concurrent.CancellationException || output(job, fmt.ext) == null) throw e
             }
-            Engine.checkCancelled(processId)
             val produced = output(job, fmt.ext) ?: throw IllegalStateException("Download finished but the converted file wasn't found.")
             // keep the album cover for the library/player (works for every format and the cloud folder)
             ArtStore.saveFromUrl(ctx, track.artist, track.title, track.artworkUrl)
@@ -96,6 +64,56 @@ class Downloader(private val ctx: Context, private val search: Search) {
         } catch (e: Throwable) {
             job.deleteRecursively(); throw e
         }
+    }
+
+    /** Read the page, then download + convert it to `audio.<ext>` in [job]. */
+    private fun download(source: String, track: Track, fmt: AudioFormat, bitrate: String, processId: String,
+                         job: File, progress: (Float, String) -> Unit) {
+        progress(0.06f, "Reading the song page…")
+        val info = Engine.json(YoutubeDLRequest(source).apply {
+            addOption("--no-playlist"); addOption("-f", "bestaudio/best"); addOption("-J")
+        })
+        // our metadata wins over the video's (yt-dlp's meta_* fields)
+        info.put("meta_title", track.title)
+        if (track.artist.isNotEmpty()) info.put("meta_artist", track.artist)
+        if (track.album.isNotEmpty()) info.put("meta_album", track.album)
+        info.put("meta_genre", track.genre.ifEmpty { track.subcategory })
+        if (track.year.isNotEmpty()) info.put("meta_date", track.year)
+        if (track.trackNumber > 0) info.put("meta_track", track.trackNumber.toString())
+        if (track.artworkUrl.isNotEmpty() && track.source != "YouTube") {   // album cover, not a video frame
+            info.put("thumbnails", JSONArray().put(JSONObject().put("url", track.artworkUrl).put("id", "cover")))
+            info.put("thumbnail", track.artworkUrl)
+        }
+        val infoFile = File(job, "info.json").apply { writeText(info.toString()) }
+
+        // cover embedding is supported for these without extra python modules
+        val embedArt = fmt.key in setOf("mp3", "m4a")
+        val req = YoutubeDLRequest(emptyList()).apply {
+            addOption("--load-info-json", infoFile.absolutePath)
+            addOption("-f", "bestaudio/best")
+            addOption("-x"); addOption("--audio-format", fmt.codec)
+            addOption("--audio-quality", if (fmt.lossy) "${bitrate}K" else "0")
+            addOption("-o", File(job, "audio.%(ext)s").absolutePath)
+            addOption("--embed-metadata")
+            if (embedArt) { addOption("--embed-thumbnail"); addOption("--convert-thumbnails", "jpg") }
+            addOption("--no-mtime")
+            addOption("--newline")
+        }
+        var converting = false
+        try {
+            Engine.execute(req, processId) { p, _, line ->
+                when {
+                    line.contains("[ExtractAudio]") -> { converting = true; progress(0.9f, "Converting…") }
+                    line.contains("[Metadata]") || line.contains("[EmbedThumbnail]") -> progress(0.96f, "Adding song info…")
+                    !converting && p >= 0 -> progress(0.08f + 0.8f * (p / 100f), "Downloading… ${p.toInt()}%")
+                }
+            }
+        } catch (e: Throwable) {
+            // a failed cover embed still leaves a good audio file; anything else is a real error
+            // (and a stopped download may leave a half-converted one: never keep that)
+            if (e is java.util.concurrent.CancellationException || output(job, fmt.ext) == null) throw e
+        }
+        Engine.checkCancelled(processId)
     }
 
     private fun output(dir: File, ext: String) = dir.listFiles()?.firstOrNull { it.name == "audio.$ext" && it.length() > 0 }
@@ -132,7 +150,7 @@ class Downloader(private val ctx: Context, private val search: Search) {
         val unique = CloudLibrary.uniqueName(dir, name)
         val doc = dir.createFile("application/octet-stream", unique)
             ?: throw java.io.IOException("Couldn't create the file in your cloud folder.")
-        ctx.contentResolver.openOutputStream(doc.uri)!!.use { out -> open().use { it.copyTo(out) } }
+        CloudLibrary.write(ctx, doc, open)
         val shown = listOf(s.cloudName.ifEmpty { "Cloud" }, s.cloudSubfolder, safeName(track.category),
             safeName(track.subcategory), unique).filter { it.isNotEmpty() }.joinToString("/")
         return SavedFile(doc.uri, "Cloud", shown)

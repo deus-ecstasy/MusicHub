@@ -33,7 +33,7 @@ class Player : public QObject {
     Q_PROPERTY(QVariantList queue READ queueList NOTIFY queueChanged)
     Q_PROPERTY(QColor coverColor READ coverColor NOTIFY coverColorChanged)
 public:
-    enum Reason { Auto = 0, User = 1, Replaced = 2 };
+    enum Reason { Auto = 0, User = 1, Replaced = 2, Failed = 3 };   // Failed: the last one couldn't be played
     explicit Player(QObject* parent = nullptr);
 
     bool hasMedia() const { return index_ >= 0 && index_ < items_.size(); }
@@ -58,6 +58,9 @@ public:
     void append(const QueueItem& item) { insert(count(), item); }
     void replaceItem(int i, const QueueItem& item);
     void removeIds(const QSet<QString>& ids);
+    /** The playing file is about to be moved: close it, then carry on from the same spot. */
+    void suspend();
+    void resume();
 
     Q_INVOKABLE void togglePlay();
     Q_INVOKABLE void pause() { player_.pause(); }
@@ -86,6 +89,8 @@ signals:
 
 private:
     void load(int i, bool play, int reason);
+    void open(const QString& path);
+    void close();
     void onStatus(QMediaPlayer::MediaStatus s);
     void updateCover();
 
@@ -97,6 +102,8 @@ private:
     bool shuffle_ = false, ended_ = false;
     int repeat_ = 0;
     qint64 lastPos_ = 0;
+    bool suspended_ = false, resumePlaying_ = false;
+    qint64 resumeAt_ = -1;        // where to carry on once the file is open again
     QColor coverColor_{"#2E1F66"};
     int coverToken_ = 0;
 };

@@ -17,8 +17,18 @@ Rectangle {
         GradientStop { position: 0.75; color: Theme.bg }
     }
 
-    onSongKeyChanged: { lyrics = null; if (visible && cur.title) app.loadLyrics(cur.artist, cur.title, player.duration / 1000) }
-    onVisibleChanged: if (visible && cur.title && !lyrics) app.loadLyrics(cur.artist, cur.title, player.duration / 1000)
+    // The song's length picks the lyrics with the right timings, and it's only known once the file is open
+    property string lyricsAsked: ""
+    function wantLyrics(anyLength) {
+        if (!visible || !cur.title || lyrics || lyricsAsked === songKey) return
+        if (player.duration <= 0 && !anyLength) { noLength.restart(); return }
+        lyricsAsked = songKey
+        app.loadLyrics(cur.artist, cur.title, player.duration / 1000)
+    }
+    onSongKeyChanged: { lyrics = null; lyricsAsked = ""; wantLyrics() }
+    onVisibleChanged: { if (!lyrics) lyricsAsked = ""; wantLyrics() }
+    Timer { id: noLength; interval: 4000; onTriggered: np.wantLyrics(true) }
+    Connections { target: player; function onDurationChanged() { np.wantLyrics() } }
     Connections { target: app; function onLyricsLoaded(key, l) { if (key === np.songKey) np.lyrics = l } }
     MouseArea { anchors.fill: parent }   // don't click through to the page underneath
 

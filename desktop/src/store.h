@@ -108,7 +108,7 @@ namespace TempStore {
 inline const QString CLOUD_FOLDER = "MusicHub Temp";
 QString dir(const Settings& s);                 // where temp songs go right now (call on the UI thread)
 QString save(const QString& dir, const QString& file, const QString& name);   // move in, returns new path
-void clear(const Settings& s);
+void clear(const Settings& s, bool unfinishedToo = true);
 QPair<int, qint64> stats(const Settings& s);
 }
 
@@ -136,7 +136,7 @@ QImage load(const QString& path, const QString& artist, const QString& title);  
 void saveFromUrl(const QString& artist, const QString& title, const QString& url);
 void saveImage(const QString& artist, const QString& title, const QByteArray& bytes);
 QColor color(const QImage& img);
-QString catalogueArt(const QString& artist, const QString& title);
+QString catalogueArt(const QString& artist, const QString& title, bool* offline = nullptr);
 }
 
 /** image://art/<id> – covers for library songs (embedded, cached or looked up). */

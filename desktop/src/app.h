@@ -73,7 +73,7 @@ public:
     Q_INVOKABLE void replay(const QVariantMap& entry);
     Q_INVOKABLE QString rowStatus(const QVariantMap& track) const;     // "", "loading", "playing"
     Q_INVOKABLE QString songKey(const QString& artist, const QString& title) const {
-        return Recommend::artistKey(artist) + "|" + Recommend::titleKey(title);
+        return SongMatch::songKey(artist, title);
     }
 
     // ---- keeping, favorites, download options
@@ -167,4 +167,5 @@ private:
     QList<Job> jobs_;
     QHash<QString, QVariantMap> lyricsCache_;
     QString lastPlayId_;
+    int playToken_ = 0;      // looking a song up before it plays: only the last thing you tapped may start
 };

@@ -359,8 +359,11 @@ private fun FullPlayer(vm: AppViewModel, onDismiss: () -> Unit) {
 @Composable
 private fun LyricsCard(vm: AppViewModel, p: PlayerState) {
     if (p.title.isEmpty()) return
-    val lyrics by produceState<Lyrics?>(null, p.artist, p.title) {
+    // The song's length picks the lyrics with the right timings, and it's only known once the file is open
+    val lengthKnown = p.durationMs > 0
+    val lyrics by produceState<Lyrics?>(null, p.artist, p.title, lengthKnown) {
         value = null
+        if (!lengthKnown) kotlinx.coroutines.delay(4000)
         value = vm.lyrics(p.artist, p.title, p.durationMs / 1000.0)
     }
     Surface(shape = RoundedCornerShape(18.dp), color = Color.White.copy(alpha = 0.07f),

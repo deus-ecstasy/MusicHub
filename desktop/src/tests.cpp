@@ -3,6 +3,7 @@
 #include "discover.h"
 #include "search.h"
 #include "store.h"
+#include "songmatch.h"
 
 #include <QCoreApplication>
 #include <cstdio>
@@ -15,7 +16,9 @@ static void check(const QString& label, bool ok) {
 
 #include "engine.h"
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QTemporaryDir>
 
 /** mhtests --download : a real download through yt-dlp + ffmpeg (tags, cover, filing). */
@@ -126,6 +129,85 @@ int main(int argc, char** argv) {
     check("owned: wokeuplikethis*", Library::find(libs, "Playboi Carti", QString::fromUtf8("wokeuplikethis* (feat. Lil Uzi Vert)")).has_value());
     check("owned: How U Feel", Library::find(libs, "Travis Scott", "How U Feel").has_value());
     check("not owned: different artist", !Library::find(libs, "The Guess Who", "No Time").has_value());
+
+    // --- moving a song that's open in another program: it fails cleanly, without a second copy
+    {
+        QTemporaryDir lib;
+        QDir(lib.path()).mkpath("Pop/General");
+        QFile song(lib.path() + "/Pop/General/a.mp3");
+        song.open(QIODevice::WriteOnly); song.write("x"); song.close();
+        song.open(QIODevice::ReadOnly);                       // Windows won't move or delete it now
+        bool failed = false;
+        try { Library::move(song.fileName(), lib.path(), "Rock", "Metal"); } catch (const std::exception&) { failed = true; }
+        check("a stuck file isn't moved and isn't doubled", failed && song.exists() && !QFile::exists(lib.path() + "/Rock/Metal/a.mp3"));
+        song.close();
+        const QString moved = Library::move(song.fileName(), lib.path(), "Rock", "Metal");
+        check("once it's free it moves, and the empty folders go", QFile::exists(moved) && !QFile::exists(lib.path() + "/Pop"));
+    }
+
+    // --- the song that plays must be the song you tapped (real YouTube results, saved in testdata/picks.json)
+    QFile saved(TESTDATA "/picks.json");
+    check("saved results open", saved.open(QIODevice::ReadOnly));
+    for (const auto& v : QJsonDocument::fromJson(saved.readAll()).array()) {
+        const auto o = v.toObject();
+        Track want; want.title = o["title"].toString(); want.artist = o["artist"].toString(); want.album = o["album"].toString();
+        want.duration = o["duration"].toDouble(); want.explicitness = o["explicit"].toString();
+        QString got;
+        try {
+            got = s.resolveSource(want, [&](const QString&, int) {
+                QList<Track> l;
+                for (const auto& r : o["results"].toArray()) {
+                    const auto c = r.toObject();
+                    Track t; t.sourceUrl = c["id"].toString(); t.channel = c["channel"].toString(); t.duration = c["duration"].toDouble();
+                    t.tags = {c["title"].toString()}; l << t;
+                }
+                return l;
+            });
+        } catch (const std::exception& e) { got = e.what(); }
+        check("plays the right song: " + want.display(), got == o["pick"].toString());
+    }
+    {
+        Track ur; ur.title = "Ur"; ur.artist = "SZA"; ur.duration = 236;
+        int asked = 0; QString got;
+        try {
+            got = s.resolveSource(ur, [&](const QString&, int) {
+                ++asked;
+                Track a, b, c;
+                a.sourceUrl = "a"; a.tags = {"SZA - Open Arms (Official Audio) ft. Travis Scott"}; a.channel = "SZA"; a.duration = 240;
+                b.sourceUrl = "b"; b.tags = {"Usher - U R (Official Audio)"}; b.channel = "Usher"; b.duration = 236;
+                c.sourceUrl = "c"; c.tags = {"SZA - Ur (Karaoke Version)"}; c.channel = "Sing King"; c.duration = 236;
+                return QList<Track>{a, b, c};
+            });
+        } catch (const std::exception&) {}
+        check("never plays a different song, and searches more widely first", got.isEmpty() && asked == 4);
+        try { s.resolveSource(ur, [](const QString&, int) -> QList<Track> { throw std::runtime_error("ERROR: [Errno 11001] getaddrinfo failed"); }); }
+        catch (const std::exception& e) { got = e.what(); }
+        check("offline isn't called \"not found\"", got.startsWith("Couldn't connect"));
+    }
+    const auto same = [](const char* a1, const char* t1, const char* a2, const char* t2) {
+        return SongMatch::same(SongMatch::id(QString::fromUtf8(a1), QString::fromUtf8(t1)), SongMatch::id(QString::fromUtf8(a2), QString::fromUtf8(t2)));
+    };
+    check("same song, other spelling", same("The Weeknd", "Blinding Lights", "Weeknd", "Blinding Lights (Official Audio)") &&
+          same("Kanye West", "Runaway (feat. Pusha T)", "Kanye West, Pusha T", "Runaway") &&
+          same("Lil Nas X & Jack Harlow", "INDUSTRY BABY", "Lil Nas X", "Industry Baby") &&
+          same("Tyler, The Creator", "See You Again (feat. Kali Uchis)", "Tyler, The Creator & Kali Uchis", "See You Again") &&
+          same("Someone", "Some Song Pt. 2", "Someone", "Some Song (Part II)") &&
+          same("Queen", "Bohemian Rhapsody - Remastered 2011", "Queen", "Bohemian Rhapsody"));
+    check("not the same song or version", !same("BTS", "Boy With Luv", "BTS", "Boy In Luv") && !same("NF", "Intro", "NF", "Intro 2") &&
+          !same("Taylor Swift", "Love Story", "Taylor Swift", "Love Story (Taylor's Version)") &&
+          !same("Mike Posner", "I Took a Pill in Ibiza", "Mike Posner", "I Took a Pill in Ibiza (Seeb Remix)") &&
+          !same("Future", "Low Life", "Future Islands", "Low Life") && !same("", "Hello", "", "Hello") &&
+          !same("Ken Carson", "overseas", "Ken Carson", "overseas (𝙎𝙡𝙤𝙬𝙚𝙙 + 𝙧𝙚𝙫𝙚𝙧𝙗)"));
+    check("acts with a separator in their name stay whole", Recommend::mainArtist("Tyler, The Creator & Kali Uchis") == "Tyler, The Creator" &&
+          Recommend::mainArtist("Earth, Wind & Fire") == "Earth, Wind & Fire" && Recommend::mainArtist("Lil Nas X & Jack Harlow") == "Lil Nas X" &&
+          Recommend::mainArtist("Drake & The Weeknd") == "Drake" && Recommend::mainArtist("Travis Scott x Quavo") == "Travis Scott");
+    check("artist pages list the right artist's songs", SongMatch::isBy("Tyler, The Creator", "Tyler, The Creator & Kali Uchis") &&
+          SongMatch::isBy("The Weeknd", "Metro Boomin, The Weeknd & 21 Savage") && !SongMatch::isBy("Future", "Future Islands") &&
+          !SongMatch::isBy("Tyler, The Creator", "Tyler Childers"));
+    check("other versions get their own cover and lyrics", SongMatch::songKey("Adele", "Hello (Official Video)") == "adele|hello" &&
+          SongMatch::songKey("Taylor Swift", "Love Story (Taylor's Version)") == "taylor swift|love story|ver:taylors");
+    auto tyler = Artists::page("Tyler, The Creator");
+    check("artist page: Tyler, The Creator", tyler && tyler->name == "Tyler, The Creator");
 
     std::printf("\n%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

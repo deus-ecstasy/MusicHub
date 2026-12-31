@@ -32,7 +32,12 @@ Item {
                     background: Item {}
                     onAccepted: app.startSearch(text)
                     Component.onCompleted: forceActiveFocus()
-                    Connections { target: app; function onSearchChanged() { if (app.search.query && app.search.query !== field.text) field.text = app.search.query } }
+                    // show a new search here, but leave what you're typing alone when its results come in
+                    property string shownQuery: ""
+                    Connections { target: app; function onSearchChanged() {
+                        const q = app.search.query || ""
+                        if (q !== field.shownQuery) { field.shownQuery = q; if (q) field.text = q }
+                    } }
                 }
                 IconButton {
                     visible: field.text !== ""

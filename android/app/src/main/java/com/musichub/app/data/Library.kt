@@ -164,17 +164,29 @@ object CloudLibrary {
         }
         val target = dest.createFile("application/octet-stream", uniqueName(dest, name))
             ?: throw java.io.IOException("Couldn't create the file in the new folder.")
-        ctx.contentResolver.openInputStream(src)!!.use { i -> ctx.contentResolver.openOutputStream(target.uri)!!.use { i.copyTo(it) } }
+        write(ctx, target) { ctx.contentResolver.openInputStream(src) ?: throw java.io.IOException("The song couldn't be opened.") }
         file.delete()
         parent?.let { cleanup(root, it) }
         return target.uri.toString()
+    }
+
+    /** Copy a song into the new file [target]; if that fails, no half-written file is left in the library. */
+    fun write(ctx: Context, target: DocumentFile, open: () -> java.io.InputStream) {
+        try {
+            open().use { i -> (ctx.contentResolver.openOutputStream(target.uri)
+                ?: throw java.io.IOException("Couldn't write to your cloud folder.")).use { i.copyTo(it) } }
+        } catch (e: Throwable) {
+            runCatching { target.delete() }
+            throw e
+        }
     }
 
     fun delete(ctx: Context, s: SettingsValues, uri: String) {
         val src = Uri.parse(uri)
         val root = root(ctx, s, create = false)
         val parent = root?.let { parentOf(ctx, it, src) }
-        DocumentFile.fromSingleUri(ctx, src)?.delete()
+        val file = DocumentFile.fromSingleUri(ctx, src)
+        if (file != null && !file.delete() && file.exists()) throw java.io.IOException("your cloud app didn't delete it (are you offline?)")
         if (root != null && parent != null) cleanup(root, parent)
     }
 

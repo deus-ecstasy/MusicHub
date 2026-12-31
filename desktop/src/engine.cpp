@@ -11,8 +11,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QReadWriteLock>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QThread>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -52,16 +54,17 @@ static void hideConsole(QProcess& p) {
 // upload) stop with it too, not just the download step.
 static thread_local CancelToken currentDownload;
 
-QByteArray run(const QStringList& args, const CancelToken& cancelArg, const std::function<void(const QString&)>& onLine,
-               int timeoutMs) {
-    if (!available()) throw std::runtime_error("The download engine (yt-dlp) is missing from the tools folder.");
-    const CancelToken cancel = cancelArg ? cancelArg : currentDownload;
-    if (cancel && cancel->load()) throw CancelledError();
+// yt-dlp keeps reading its own exe while it runs, so replacing that file breaks the downloads in progress.
+// Every run holds this for reading; an update swaps the file only when nothing is running.
+static QReadWriteLock engineFile;
+
+static QByteArray runProgram(const QString& program, const QStringList& args, const CancelToken& cancel,
+                             const std::function<void(const QString&)>& onLine, int timeoutMs) {
     QProcess p;
     hideConsole(p);
     QStringList full{"--encoding", "utf-8", "--ffmpeg-location", toolsDir(), "--no-warnings"};
     full += args;
-    p.start(ytdlp(), full);
+    p.start(program, full);
     if (!p.waitForStarted(15000)) throw std::runtime_error("Couldn't start the download engine.");
     QByteArray out, pending;
     QElapsedTimer t; t.start();
@@ -94,6 +97,15 @@ QByteArray run(const QStringList& args, const CancelToken& cancelArg, const std:
     return out;
 }
 
+QByteArray run(const QStringList& args, const CancelToken& cancelArg, const std::function<void(const QString&)>& onLine,
+               int timeoutMs) {
+    if (!available()) throw std::runtime_error("The download engine (yt-dlp) is missing from the tools folder.");
+    const CancelToken cancel = cancelArg ? cancelArg : currentDownload;
+    if (cancel && cancel->load()) throw CancelledError();
+    QReadLocker inUse(&engineFile);
+    return runProgram(ytdlp(), args, cancel, onLine, timeoutMs);
+}
+
 QJsonObject json(const QStringList& args, const CancelToken& cancel) {
     QByteArray out = run(args, cancel);
     int i = out.indexOf('{');
@@ -112,11 +124,27 @@ QString version() {
 }
 
 QString update() {
+    // Update a copy, then swap it in between two downloads
+    const QString work = toolsDir() + "/update", copy = work + "/yt-dlp.exe", old = ytdlp() + ".old";
+    struct Cleanup { QString dir; ~Cleanup() { QDir(dir).removeRecursively(); } } cleanup{work};
     try {
-        QString out = QString::fromUtf8(run({"-U"}, {}, {}, 120000));
+        QDir(work).removeRecursively();
+        QDir().mkpath(work);
+        if (!QFile::copy(ytdlp(), copy)) throw std::runtime_error("the tools folder can't be written to");
+        const QString out = QString::fromUtf8(runProgram(copy, {"-U"}, {}, {}, 120000));
         if (out.contains("up to date", Qt::CaseInsensitive)) return "Already up to date.";
-        if (out.contains("Updated", Qt::CaseInsensitive)) return "Updated to the latest version.";
-        return out.split('\n').last().trimmed().left(120);
+        if (!out.contains("Updated", Qt::CaseInsensitive)) return out.trimmed().split('\n').last().trimmed().left(120);
+        QElapsedTimer waited; waited.start();
+        while (!engineFile.tryLockForWrite(0)) {         // (0 = don't make new downloads queue behind us)
+            if (waited.elapsed() > 10 * 60000) return "The update didn't go in because songs kept downloading. Try again later.";
+            QThread::msleep(50);
+        }
+        QFile::remove(old);
+        bool done = QFile::rename(ytdlp(), old);
+        if (done && !QFile::rename(copy, ytdlp())) { QFile::rename(old, ytdlp()); done = false; }
+        engineFile.unlock();
+        QFile::remove(old);
+        return done ? "Updated to the latest version." : "Couldn't put the update in place. Try again later.";
     } catch (const std::exception& e) {
         return "Couldn't check for updates (" + friendlyError(e).left(80) + ").";
     }
@@ -159,13 +187,24 @@ QString fetch(Track& track, const QString& formatKey, const QString& bitrate, co
             return fi.exists() && fi.size() > 0 ? fi.absoluteFilePath() : QString();
         };
         progress(0.06, "Downloading…");
-        run(args, cancel, [&](const QString& line) {
-            if (line.contains("[ExtractAudio]")) { converting = true; progress(0.9, "Converting…"); }
-            else if (!converting) {
-                auto m = PCT.match(line);
-                if (m.hasMatch()) { double p = m.captured(1).toDouble(); progress(0.06 + 0.82 * p / 100.0, QString("Downloading… %1%").arg(int(p))); }
+        // YouTube sometimes refuses a download ("403") that works when the page is read again
+        for (int attempt = 1;; ++attempt) {
+            try {
+                run(args, cancel, [&](const QString& line) {
+                    if (line.contains("[ExtractAudio]")) { converting = true; progress(0.9, "Converting…"); }
+                    else if (!converting) {
+                        auto m = PCT.match(line);
+                        if (m.hasMatch()) { double p = m.captured(1).toDouble(); progress(0.06 + 0.82 * p / 100.0, QString("Downloading… %1%").arg(int(p))); }
+                    }
+                });
+                break;
+            } catch (const CancelledError&) { throw; }
+              catch (const std::runtime_error& e) {
+                if (attempt == 3 || !QString::fromUtf8(e.what()).contains("Error 403")) throw;
+                qInfo().noquote() << "refused (403), trying again:" << track.display();
+                QThread::msleep(1000);
             }
-        });
+        }
         const QString produced = output();
         if (produced.isEmpty()) throw std::runtime_error("Download finished but the converted file wasn't found.");
 

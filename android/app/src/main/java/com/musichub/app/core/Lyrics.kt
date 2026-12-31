@@ -49,6 +49,7 @@ object LyricsSource {
     private fun fromJson(o: JSONObject) = Lyrics(Lyrics.parseLrc(o.optString("syncedLyrics").takeIf { it != "null" }.orEmpty()),
         o.optString("plainLyrics").takeIf { it != "null" }.orEmpty())
 
+    /** Throws when LRCLIB can't be reached, so that isn't remembered as "no lyrics". */
     fun fetch(artist: String, title: String, durationSec: Double = 0.0): Lyrics {
         val a = Recommend.mainArtist(artist)
         val t = Text.stripFeat(title).replace(Regex("""(?i)\s+(ft|feat)\.?\s.*$"""), "")
@@ -62,8 +63,7 @@ object LyricsSource {
             if (!l.isEmpty) return l
         }
         // 2. search, keeping only real matches (same title and artist), synced lyrics first
-        val arr = runCatching { JSONArray(Search.httpGet("$API/search", mapOf("artist_name" to a, "track_name" to t))) }.getOrNull()
-            ?: return Lyrics.NONE
+        val arr = JSONArray(Search.httpGet("$API/search", mapOf("artist_name" to a, "track_name" to t)))
         val tk = Recommend.titleKey(t); val ak = Recommend.artistKey(a)
         val matches = (0 until arr.length()).map { arr.getJSONObject(it) }.filter { o ->
             Recommend.titleKey(o.optString("trackName")) == tk &&

@@ -1,8 +1,11 @@
 #include "search.h"
 #include "engine.h"
+#include "discover.h"
+#include "songmatch.h"
 
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QUrl>
 #include <QUrlQuery>
 #include <algorithm>
@@ -186,7 +189,7 @@ QList<Track> Search::youtubeSearch(const QString& query, int n) const {
         const QString art = thumbs.isEmpty() ? QString() : thumbs.last().toObject().value("url").toString();
         Track t;
         t.title = title; t.artist = artist; t.duration = e.value("duration").toDouble();
-        t.artworkUrl = art; t.thumbUrl = art; t.sourceUrl = url; t.source = "YouTube"; t.channel = channel;
+        t.artworkUrl = art; t.thumbUrl = art; t.sourceUrl = url; t.source = "YouTube"; t.channel = channel; t.fromPage = true;
         t.tags = {str(e, "title")};
         out << t.autoFolder();
     }
@@ -194,16 +197,38 @@ QList<Track> Search::youtubeSearch(const QString& query, int n) const {
 }
 
 // ---------------------------------------------------------------------------- link search
+/** Artists and length (seconds) of a Spotify track. The link preview only has the title, and many songs share one. */
+std::optional<QPair<QString, double>> Search::spotifyDetails(const QString& url) {
+    static const QRegularExpression ID(R"(/track/([A-Za-z0-9]+))"), ARTISTS(R"("artists":\s*(\[[^\]]*\]))"), DURATION(R"("duration":\s*(\d+))");
+    const auto id = ID.match(url);
+    if (!id.hasMatch()) return std::nullopt;
+    try {
+        const QString page = QString::fromUtf8(Http::get("https://open.spotify.com/embed/track/" + id.captured(1)));
+        QStringList names;
+        for (const auto& a : QJsonDocument::fromJson(ARTISTS.match(page).captured(1).toUtf8()).array()) names << a.toObject().value("name").toString();
+        names.removeAll(QString());
+        if (names.isEmpty()) return std::nullopt;
+        return QPair<QString, double>{names.join(", "), DURATION.match(page).captured(1).toDouble() / 1000.0};
+    } catch (...) { return std::nullopt; }
+}
 QList<Track> Search::searchByLink(const QString& raw) const {
     QString url = raw.trimmed();
     if (!url.toLower().startsWith("http")) url = "https://" + url;
     const QUrl u(url);
     const QString host = u.host().toLower();
 
-    if (host.contains("spotify.com")) {   // not downloadable directly – read the title and match it
-        const QString title = Http::getObject("https://open.spotify.com/oembed", {{"url", url}}).value("title").toString();
+    if (host.contains("spotify.com")) {   // not downloadable directly – read which song it is and match it
+        const QJsonObject info = Http::getObject("https://open.spotify.com/oembed", {{"url", url}});
+        const QString title = info.value("title").toString();
         if (title.isEmpty()) throw std::runtime_error("Couldn't read that Spotify link.");
-        return searchByName(title);
+        const auto details = spotifyDetails(url);
+        if (!details) return searchByName(title);                    // (an album or playlist link)
+        const Lookup found = lookup(details->first, title, details->second);
+        if (found.track) return {*found.track};
+        Track t;
+        t.title = title; t.artist = details->first; t.duration = details->second; t.genre = found.genre; t.source = "Spotify";
+        t.artworkUrl = t.thumbUrl = info.value("thumbnail_url").toString();
+        return {t.autoFolder()};
     }
     if (host.contains("music.apple.com") || host.contains("itunes.apple.com")) {
         QString id = QUrlQuery(u).queryItemValue("i");
@@ -236,16 +261,18 @@ QList<Track> Search::searchByLink(const QString& raw) const {
     track.duration = info.value("duration").toDouble(); track.year = year; track.artworkUrl = str(info, "thumbnail");
     track.sourceUrl = str(info, "webpage_url").isEmpty() ? url : str(info, "webpage_url");
     track.source = str(info, "extractor_key").isEmpty() ? "Web" : str(info, "extractor_key");
-    track.tags = tags;
+    track.tags = tags; track.fromPage = true;
     track.autoFolder();
-    try {   // enrich with catalogue info (genre, album, cover art) if a confident match exists
+    try {   // enrich with catalogue info (genre, album, cover art) if this upload is a song from the catalogue
+        const QString pageTitle = str(info, "title").isEmpty() ? title : str(info, "title");
         auto items = itunesSearch(artist + " " + title, 8);
         std::stable_sort(items.begin(), items.end(), [](const QJsonObject& a, const QJsonObject& b) {
             return (str(a, "trackExplicitness") == "cleaned") < (str(b, "trackExplicitness") == "cleaned");
         });
         for (const auto& item : items) {
             const Track c = fromItunes(item);
-            if (Text::sim(c.title, title) > 0.75 && Text::sim(c.artist, artist) > 0.6) {
+            const auto v = SongMatch::judge(SongMatch::Want(c.title, c.artist, c.duration, c.album), pageTitle, uploader, track.duration);
+            if (v && v->same) {
                 if (track.album.isEmpty()) track.album = c.album;
                 if (track.genre.isEmpty()) track.genre = c.genre;
                 if (!c.year.isEmpty()) track.year = c.year;
@@ -289,7 +316,7 @@ QList<Track> Search::searchWide(const QString& query, const QList<Track>& best, 
     QList<Track> results = best;
     QSet<QString> seen;
     auto key = [](const Track& t) {
-        return editionKey(Text::stripFeat(t.title)) + "|" + (t.artist.isEmpty() ? QString() : Text::clean(t.artist).section(' ', 0, 0));
+        return editionKey(Text::stripFeat(t.title)) + "|" + Recommend::artistKey(t.artist);
     };
     for (const auto& t : results) seen.insert(key(t));
 
@@ -335,44 +362,72 @@ SearchOutcome Search::findSmart(const QString& query) const {
     return o;
 }
 
-// ---------------------------------------------------------------------------- download source
-QString Search::resolveSource(const Track& track) const {
-    if (!track.sourceUrl.isEmpty()) return track.sourceUrl;
-    const QString reference = track.artist + " " + track.title;
-    QStringList queries{track.artist + " - " + track.title + " official audio"};
-    if (track.wantClean) queries.prepend(track.artist + " - " + track.title + " clean");
-    else if (track.explicitness != "notExplicit") queries.prepend(track.artist + " - " + track.title + " explicit");
-    QList<Track> candidates;
-    QSet<QString> seen;
-    for (const auto& q : queries) {
-        QList<Track> found;
-        try { found = youtubeSearch(q, 8); } catch (...) { continue; }
-        for (const auto& c : found) if (!seen.contains(c.sourceUrl)) { seen.insert(c.sourceUrl); candidates << c; }
+// ---------------------------------------------------------------------------- the right song
+Search::Lookup Search::choose(const QList<Track>& items, const QString& artist, const QString& title, double duration) {
+    const SongMatch::Id want = SongMatch::id(artist, title);
+    Lookup out;
+    std::tuple<bool, bool, double> best;
+    for (const auto& t : items) {
+        const SongMatch::Id is = SongMatch::id(t.artist, t.title);
+        if (out.genre.isEmpty() && SongMatch::sameArtist(want, is)) out.genre = t.genre;
+        const double off = duration > 0 && t.duration > 0 ? std::abs(t.duration - duration) : 0.0;
+        if (off > 10 || !SongMatch::same(want, is)) continue;
+        const std::tuple<bool, bool, double> rank{off > 3, t.explicitness == "cleaned", off};
+        if (!out.track || rank < best) { out.track = t; best = rank; }
     }
-    if (candidates.isEmpty()) throw std::runtime_error("No downloadable source found for this song.");
-    const QString main = track.artist.toLower().split(QRegularExpression(R"(\s*(?:&|,| feat\.? | x )\s*)")).value(0);
-    auto score = [&](const Track& c) {
-        double s = Text::sim(c.artist + " " + c.title, reference);
-        s += 0.3 * Text::sim(c.artist, track.artist);
-        if (track.duration > 0 && c.duration > 0) {
-            const double diff = std::abs(c.duration - track.duration);
-            s += diff <= 3 ? 0.6 : diff <= 10 ? 0.3 : diff > 40 ? -0.4 : 0.0;
+    if (out.track) out.track->thumbUrl = thumb(out.track->artworkUrl);
+    return out;
+}
+
+Search::Lookup Search::lookup(const QString& artist, const QString& title, double duration) const {
+    const QString name = SongMatch::id(artist, title).tags.isEmpty() ? Recommend::titleKey(title) : Text::stripFeat(title);
+    QList<Track> items;
+    try { for (const auto& i : itunesSearch(Recommend::mainArtist(artist) + " " + name, 8)) items << fromItunes(i); } catch (...) {}
+    return choose(items, artist, title, duration);
+}
+
+QString Search::resolveSource(const Track& track, const std::function<QList<Track>(const QString&, int)>& youtube) const {
+    if (!track.sourceUrl.isEmpty()) return track.sourceUrl;
+    static const QRegularExpression LYRIC(R"(\blyrics?\b)", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression OFFLINE("getaddrinfo|Errno|name resolution|resolve host|timed out|Network is unreachable|"
+                                            "Connection (refused|reset|aborted)", QRegularExpression::CaseInsensitiveOption);
+    const SongMatch::Want want(track.title, track.artist, track.duration, track.album);
+    const QString reference = track.artist + " " + track.title;
+    QSet<QString> seen;
+    QString best, error;
+    double bestScore = 0;
+    bool rightVersion = false, answered = false;
+
+    const auto look = [&](const QString& query, int n) {
+        QList<Track> found;
+        try { found = youtube(query, n); }
+        catch (const CancelledError&) { throw; }
+        catch (const std::exception& e) { error = QString::fromUtf8(e.what()); return; }
+        answered = true;
+        for (const auto& c : found) {
+            if (seen.contains(c.sourceUrl)) continue;
+            seen.insert(c.sourceUrl);
+            const QString full = c.tags.isEmpty() ? c.title : c.tags.first();          // untrimmed YouTube title
+            const auto v = SongMatch::judge(want, full, c.channel, c.duration);
+            if (!v) continue;
+            double s = v->score;
+            const bool censored = censoredPenalty(full, reference) > 0, expl = matchesExplicit(full);
+            if (track.hasExplicitLyrics() && !v->official && LYRIC.match(full).hasMatch()) s -= 0.2;
+            if (track.wantClean) s += censored ? 0.3 : expl ? -0.3 : 0.0;
+            else { if (censored) s -= 0.6; if (expl) s += 0.2; }
+            if (best.isEmpty() || s > bestScore) { best = c.sourceUrl; bestScore = s; rightVersion = v->same; }
         }
-        s -= junkPenalty(c.title, track.title);
-        const QString full = c.tags.isEmpty() ? c.title : c.tags.first();
-        QString ch = c.channel.toLower(); ch.replace(QRegularExpression(R"((\s*-\s*topic|vevo|official)$)"), ""); ch = ch.trimmed();
-        if (!ch.isEmpty() && !main.isEmpty() && (Text::sim(ch, main) > 0.8 || QString(ch).remove(' ').contains(QString(main).remove(' '))))
-            s += 0.35;
-        const bool censored = censoredPenalty(full, reference) > 0;
-        const bool expl = matchesExplicit(full);
-        if (track.hasExplicitLyrics() && QRegularExpression(R"(\blyrics?\b)", QRegularExpression::CaseInsensitiveOption).match(full).hasMatch())
-            s -= 0.2;
-        if (track.wantClean) s += censored ? 0.3 : expl ? -0.3 : 0.0;
-        else { if (censored) s -= 0.6; if (expl) s += 0.2; }
-        return s;
     };
-    const Track* best = &candidates.first();
-    double bestScore = score(*best);
-    for (const auto& c : candidates) { double sc = score(c); if (sc > bestScore) { bestScore = sc; best = &c; } }
-    return best->sourceUrl;
+
+    if (track.wantClean) look(track.artist + " - " + track.title + " clean", 8);
+    else if (track.explicitness != "notExplicit") look(track.artist + " - " + track.title + " explicit", 8);
+    look(track.artist + " - " + track.title + " official audio", 8);
+    if (!rightVersion) {     // not found (or only as a remix, live …): search more widely
+        look(Recommend::mainArtist(track.artist) + " " + (want.vers.isEmpty() ? Recommend::titleKey(track.title) : track.title), 15);
+        if (!rightVersion) look(track.artist + " " + track.title + " lyrics", 8);
+    }
+    if (!best.isEmpty()) return best;
+    if (!answered) throw std::runtime_error(OFFLINE.match(error).hasMatch()
+        ? std::string("Couldn't connect. Check your internet connection and try again.") : error.toStdString());
+    throw std::runtime_error("This exact song wasn't found on YouTube.");
 }

@@ -4,6 +4,7 @@
 
 #include "core.h"
 #include "search.h"
+#include "songmatch.h"
 
 #include <QHash>
 #include <QRandomGenerator>
@@ -24,8 +25,7 @@ public:
     explicit Owned(const QList<Song>& songs);
     bool has(const Track& t) const;
 private:
-    QSet<QString> pairs_, titles_;
-    QList<QPair<QString, QString>> pairList_;
+    QList<SongMatch::Id> ids_;
 };
 
 QList<Track> moreFrom(const Search& s, const QString& artist, const Owned& owned, int limit = 10);
@@ -77,7 +77,10 @@ private:
 
 // ---------------------------------------------------------------------------- artists & mixes
 struct RelatedArtist { QString name, picture; };
-struct ArtistPage { QString name, picture; int fans = 0; QList<Candidate> top; QList<RelatedArtist> related; };
+struct ArtistPage {
+    QString name, picture; int fans = 0; QList<Candidate> top; QList<RelatedArtist> related;
+    QString genre;        // Deezer's songs don't have one, and it decides the folder
+};
 struct Mix { int number; QString seed; QStringList artists; QString picture; };
 
 namespace Artists {
@@ -93,4 +96,5 @@ struct Lyrics {
     int lineAt(qint64 positionMs) const;
     static QList<LyricLine> parseLrc(const QString& lrc);
 };
+/** Throws when LRCLIB can't be reached, so that isn't remembered as "no lyrics". */
 namespace LyricsSource { Lyrics fetch(const QString& artist, const QString& title, double durationSec = 0); }

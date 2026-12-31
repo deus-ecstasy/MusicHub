@@ -32,6 +32,8 @@ class Track(
     /** Apple's search API only returns the clean edition of explicit songs, so "cleaned" = has explicit lyrics. */
     val hasExplicitLyrics get() = explicit == "explicit" || explicit == "cleaned"
     val cataloguePreviewIsCensored get() = explicit == "cleaned" && !wantClean
+    /** You picked this very page (a pasted link or a YouTube result), not a song from the catalogue. */
+    val fromPage = sourceUrl.isNotEmpty()
     val display get() = if (artist.isNotEmpty()) "$artist - $title" else title
 
     /** A copy filed under a different Category › Subcategory. */

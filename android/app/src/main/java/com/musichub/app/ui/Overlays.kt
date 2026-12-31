@@ -46,6 +46,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,7 +66,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.musichub.app.core.ArtistPage
 import com.musichub.app.core.Candidate
-import com.musichub.app.core.Recommend
+import com.musichub.app.core.SongMatch
 import com.musichub.app.core.Track
 import com.musichub.app.playback.QueueEntry
 import com.musichub.app.ui.theme.Accent
@@ -115,6 +116,7 @@ fun QueueScreen(vm: AppViewModel) {
 
                 var dragFrom by remember { mutableIntStateOf(-1) }
                 var dragOffset by remember { mutableFloatStateOf(0f) }
+                val lastPlace by rememberUpdatedState(upcoming.lastIndex)      // (the radio adds songs while you drag)
                 val target = if (dragFrom >= 0) (dragFrom + (dragOffset / rowPx).roundToInt()).coerceIn(0, upcoming.lastIndex) else -1
                 upcoming.forEachIndexed { k, e ->
                     key(e.mediaId, k) {
@@ -138,7 +140,7 @@ fun QueueScreen(vm: AppViewModel) {
                                         detectDragGestures(
                                             onDragStart = { dragFrom = k; dragOffset = 0f },
                                             onDragEnd = {
-                                                val to = (dragFrom + (dragOffset / rowPx).roundToInt()).coerceIn(0, upcoming.lastIndex)
+                                                val to = (dragFrom + (dragOffset / rowPx).roundToInt()).coerceIn(0, lastPlace.coerceAtLeast(0))
                                                 if (dragFrom >= 0) vm.player.moveItem(base + dragFrom, base + to)
                                                 dragFrom = -1; dragOffset = 0f
                                             },
@@ -189,11 +191,8 @@ fun ArtistScreen(vm: AppViewModel, name: String) {
     val player by vm.player.state.collectAsStateWithLifecycle()
     val loaded by produceState<Pair<Boolean, ArtistPage?>>(false to null, name) { value = true to vm.artistPage(name) }
     val page = loaded.second
-    val key = Recommend.artistKey(name)
-    val mine = remember(tracks, name) {
-        tracks.filter { Recommend.artistKey(it.artist) == key || key in com.musichub.app.core.Text.clean(it.artist) }
-    }
     val shownName = page?.name ?: name
+    val mine = remember(tracks, shownName) { tracks.filter { SongMatch.isBy(shownName, it.artist) } }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -235,8 +234,8 @@ fun ArtistScreen(vm: AppViewModel, name: String) {
             if (page != null && page.top.isNotEmpty()) {
                 item { SectionTitle("Popular") }
                 itemsIndexed(page.top) { i, c ->
-                    val t = remember(c) { vm.candidateTrack(c) }
-                    ResultRow(i, t, vm.rowStatus(t, radio.loading, player.mediaId), onPlay = { vm.playCandidate(c, shownName) },
+                    val t = remember(c) { vm.candidateTrack(c, page.genre) }
+                    ResultRow(i, t, vm.rowStatus(t, radio.loading, player.mediaId), onPlay = { vm.playCandidate(c, shownName, page.genre) },
                         onLongPress = { vm.openOptions(t) })
                 }
             }

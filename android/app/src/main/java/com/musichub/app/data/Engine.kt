@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /** yt-dlp + ffmpeg (youtubedl-android). Unpacked on first launch and kept up to date,
  *  because YouTube changes break old yt-dlp versions. */
@@ -49,10 +51,14 @@ object Engine : VideoBackend {
         }
     }
 
+    // yt-dlp keeps reading its own file while it runs, so replacing it breaks the downloads in progress:
+    // an update waits for the run in progress, and the next run waits for the update.
+    private val engineFile = java.util.concurrent.locks.ReentrantReadWriteLock()
+
     /** Update yt-dlp to the latest stable release. Returns a message for the UI. */
     fun update(ctx: Context): String {
         val msg = try {
-            when (YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, YoutubeDL.UpdateChannel._STABLE)) {
+            when (engineFile.write { YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, YoutubeDL.UpdateChannel._STABLE) }) {
                 YoutubeDL.UpdateStatus.DONE -> "Updated to the latest version."
                 else -> "Already up to date."
             }
@@ -102,13 +108,15 @@ object Engine : VideoBackend {
     fun execute(req: YoutubeDLRequest, processId: String? = null,
                 callback: ((Float, Long, String) -> Unit)? = null): YoutubeDLResponse {
         awaitReadyBlocking()
-        val owner = processId ?: stepOwner.get() ?: return YoutubeDL.getInstance().execute(req, null, callback)
+        val owner = processId ?: stepOwner.get() ?: return engineFile.read { YoutubeDL.getInstance().execute(req, null, callback) }
         checkCancelled(owner)
         val step = "$owner#${stepCounter.incrementAndGet()}"     // unique per run
         runningStep[owner] = step
         try {
-            checkCancelled(owner)
-            return YoutubeDL.getInstance().execute(req, step, callback)
+            return engineFile.read {
+                checkCancelled(owner)
+                YoutubeDL.getInstance().execute(req, step, callback)
+            }
         } catch (e: Throwable) {
             checkCancelled(owner); throw e
         } finally {

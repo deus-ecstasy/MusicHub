@@ -34,6 +34,7 @@ RadioItem prepare(Track track, const Snapshot& s, const CancelToken& cancel, con
 Radio::Radio(Settings* settings, Player* player, std::function<QList<LibTrack>()> library, QObject* parent)
     : QObject(parent), settings_(settings), player_(player), library_(std::move(library)) {
     connect(player_, &Player::transitioned, this, &Radio::onTransition);
+    connect(player_, &Player::playingChanged, this, [this] { if (player_->playing()) topUp(); });
     // "songs downloaded ahead" went up: top up straight away
     connect(settings_, &Settings::changed, this, [this](const QString& key) { if (key == "radio_ahead") fillAhead(session_); });
 }
@@ -124,7 +125,8 @@ void Radio::stop() {
 }
 
 void Radio::fillAhead(int session) {
-    if (session != session_ || !active_ || filling_ || upcoming() >= ahead() || failures_ >= 4) return;
+    // (while the song you tapped is loading, the queue is still the old one: it isn't ours to fill)
+    if (session != session_ || !active_ || loading_ || filling_ || upcoming() >= ahead() || failures_ >= 4) return;
     filling_ = true;
     setState([&] { preparingNext_ = true; });
     // what the picking needs, copied for the worker thread
@@ -201,7 +203,7 @@ void Radio::fillAhead(int session) {
 
 void Radio::onTransition(const QString& prevId, const QString& newId, int reason, qint64 prevPos, int prevIndex, int newIndex) {
     Q_UNUSED(newId);
-    if (!active_) return;
+    if (!active_ || loading_) return;    // (still the old queue: don't let it steer the new radio)
     auto prev = items_.find(prevId);
     if (prev != items_.end() && reason != Player::Replaced) {
         const QString artist = prev->track.artist;
@@ -215,7 +217,7 @@ void Radio::onTransition(const QString& prevId, const QString& newId, int reason
         upNext_.reset();
         if (i < player_->count()) { auto it = items_.find(player_->at(i).id); if (it != items_.end()) upNext_ = it->track; }
     });
-    fillAhead(session_);
+    topUp();
 }
 
 void Radio::insertQueued(const RadioItem& item) {
@@ -255,6 +257,23 @@ void Radio::enqueueLibrary(const LibTrack& lib) {
 void Radio::markKept(const QString& id, const SavedFile& saved) {
     auto it = items_.find(id);
     if (it != items_.end()) { it->kept = saved; emit itemsChanged(); }
+}
+
+void Radio::filesChanged(const QHash<QString, QString>& moved, const QSet<QString>& gone) {
+    QHash<QString, RadioItem> next;
+    for (RadioItem it : std::as_const(items_)) {
+        if (it.lib && gone.contains(it.lib->path)) continue;
+        if (it.lib && moved.contains(it.lib->path)) it.lib->path = moved[it.lib->path];
+        if (it.kept && gone.contains(it.kept->path)) it.kept.reset();
+        if (it.kept && moved.contains(it.kept->path)) it.kept->path = moved[it.kept->path];
+        if (moved.contains(it.id)) {
+            if (userQueued_.remove(it.id)) userQueued_.insert(moved[it.id]);
+            it.id = moved[it.id];
+        }
+        next.insert(it.id, it);
+    }
+    items_ = next;
+    emit itemsChanged();
 }
 
 void Radio::forgetTemp() {

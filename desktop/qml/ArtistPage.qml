@@ -9,7 +9,7 @@ Rectangle {
     property var info: null
     property bool loading: true
     readonly property string shownName: info && info.ok ? info.name : name
-    readonly property var mine: { app.tracks; return app.artistSongs(name) }
+    readonly property var mine: { app.tracks; return app.artistSongs(shownName) }
     color: Theme.bg
 
     onNameChanged: { info = null; loading = true; if (name) app.loadArtist(name) }

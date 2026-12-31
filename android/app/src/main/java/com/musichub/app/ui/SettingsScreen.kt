@@ -122,8 +122,8 @@ fun SettingsScreen(vm: AppViewModel) {
             OutlinedTextField(sub, { sub = it; vm.settings.update { v -> v.copy(cloudSubfolder = it.trim()) } },
                 label = { Text("Subfolder inside it") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
             Hint("Pick a folder from any app that offers folders here (OneDrive, Nextcloud, Dropbox-sync apps, an SD card…). " +
-                 "Google Drive's app doesn't share folders with other apps — use “Upload / share” after a download, " +
-                 "or a sync app such as Autosync pointed at Music/MusicHub.")
+                 "Google Drive's app doesn't share folders with other apps — for Drive, use a sync app such as Autosync " +
+                 "pointed at Music/MusicHub.")
         }
 
         Section("Quick download saves to") {

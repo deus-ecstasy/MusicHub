@@ -43,6 +43,8 @@ public:
     void enqueue(const Track& track);
     void enqueueLibrary(const LibTrack& lib);
     void markKept(const QString& id, const SavedFile& saved);
+    /** Library files were moved (old path → new path) or deleted: follow them. */
+    void filesChanged(const QHash<QString, QString>& moved, const QSet<QString>& gone);
     void forgetTemp();
     void keep(const QString& id, const SaveTarget& target, std::function<void(Outcome<SavedFile>)> done);
 
@@ -55,6 +57,7 @@ private:
     QueueItem queueItem(const RadioItem& item, const QString& context) const;
     void reg(const RadioItem& item);
     void fillAhead(int session);
+    void topUp() { failures_ = 0; fillAhead(session_); }   // try again after failed downloads (e.g. no internet)
     /** Songs to keep ready after the current one (setting "radio_ahead", 1–5). */
     int ahead() const { const int n = settings_->get("radio_ahead").toInt(); return n < 1 ? 2 : std::min(n, 5); }
     int upcoming() const { return player_->count() - 1 - player_->currentIndex(); }

@@ -10,13 +10,14 @@ data class ArtistPage(
     val fans: Int,
     val top: List<Candidate>,          // popular songs
     val related: List<RelatedArtist>,  // fans also like
+    val genre: String = "",            // Deezer's songs don't have one, and it decides the folder
 )
 
 /** A "Daily Mix": a radio seeded by one of your top artists, with similar artists mixed in. */
 data class Mix(val number: Int, val seed: String, val artists: List<String>, val picture: String)
 
 /** Artist pages and mixes, from Deezer's public API. */
-class Artists(private val brain: RadioBrain) {
+class Artists(private val brain: RadioBrain, private val search: Search) {
     private fun json(path: String, params: Map<String, String> = emptyMap()) =
         JSONObject(Search.httpGet("https://api.deezer.com$path", params))
 
@@ -30,7 +31,7 @@ class Artists(private val brain: RadioBrain) {
                 .map { RelatedArtist(it.optString("name"), it.optString("picture_medium")) }
         }.getOrDefault(emptyList())
         return ArtistPage(info.optString("name").ifEmpty { name }, info.optString("picture_xl").ifEmpty { info.optString("picture_big") },
-            info.optInt("nb_fan"), top, related)
+            info.optInt("nb_fan"), top, related, top.firstOrNull()?.let { search.lookup(it.artist, it.title, it.duration).genre }.orEmpty())
     }
 
     /** Up to [n] mixes, one per top artist. */

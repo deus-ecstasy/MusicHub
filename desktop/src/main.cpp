@@ -1,13 +1,18 @@
 // MusicHub for Windows (C++ / Qt 6).
 #include "app.h"
+#include "async.h"
 
 #include <QAbstractNativeEventFilter>
+#include <QCryptographicHash>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QQuickWindow>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -35,12 +40,25 @@ private:
 };
 #endif
 
-int main(int argc, char* argv[]) {
-    QGuiApplication app(argc, argv);
-    app.setApplicationName("MusicHub");
-    app.setOrganizationName("MusicHub");
-    app.setWindowIcon(QIcon(":/qt/qml/MusicHub/assets/logo.png"));
-    QQuickStyle::setStyle("Basic");
+static int runApp(QGuiApplication& app) {
+    // One MusicHub at a time: a second one would empty the temp folder the first is playing from.
+    // Opening it again just brings the open window to the front.
+    const QString instance = "MusicHub-" + QString::fromLatin1(
+        QCryptographicHash::hash(Paths::roaming().toLower().toUtf8(), QCryptographicHash::Md5).toHex());
+    {
+        QLocalSocket open;
+        open.connectToServer(instance);
+        if (open.waitForConnected(1000)) {
+#ifdef Q_OS_WIN
+            AllowSetForegroundWindow(ASFW_ANY);
+#endif
+            open.write("show");
+            open.waitForBytesWritten(1000);
+            return 0;
+        }
+    }
+    QLocalServer server;
+    server.listen(instance);
 
     App hub;
     QObject::connect(&app, &QGuiApplication::aboutToQuit, &hub, &App::onQuit);
@@ -58,6 +76,16 @@ int main(int argc, char* argv[]) {
                      Qt::QueuedConnection);
     engine.loadFromModule("MusicHub", "Main");
 
+    QObject::connect(&server, &QLocalServer::newConnection, &engine, [&] {
+        while (QLocalSocket* s = server.nextPendingConnection()) QObject::connect(s, &QLocalSocket::disconnected, s, &QObject::deleteLater);
+        auto* w = engine.rootObjects().isEmpty() ? nullptr : qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        if (!w) return;
+        w->setWindowStates(w->windowStates() & ~Qt::WindowMinimized);
+        w->raise();
+        w->requestActivate();
+        qInfo() << "opened again: showing the window that's already open";
+    });
+
     // Developer test hook: MUSICHUB_TEST=<file.qml> runs a script against the live window.
     const QString test = qEnvironmentVariable("MUSICHUB_TEST");
     if (!test.isEmpty() && !engine.rootObjects().isEmpty()) {
@@ -67,4 +95,20 @@ int main(int argc, char* argv[]) {
         else qWarning().noquote() << "test script failed:" << c->errorString();
     }
     return app.exec();
+}
+
+int main(int argc, char* argv[]) {
+    QGuiApplication app(argc, argv);
+    app.setApplicationName("MusicHub");
+    app.setOrganizationName("MusicHub");
+    app.setWindowIcon(QIcon(":/qt/qml/MusicHub/assets/logo.png"));
+    QQuickStyle::setStyle("Basic");
+    const int code = runApp(app);
+    // Everything is saved and closed here. Stopped downloads get a moment to end yt-dlp, but Home's lookups
+    // may still be running too, and waiting for all of those kept MusicHub running without a window.
+    backgroundPool()->waitForDone(1000);
+#ifdef Q_OS_WIN
+    TerminateProcess(GetCurrentProcess(), UINT(code));
+#endif
+    return code;
 }

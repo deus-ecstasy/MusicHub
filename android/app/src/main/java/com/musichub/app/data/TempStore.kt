@@ -34,7 +34,7 @@ object TempStore {
             val unique = CloudLibrary.uniqueName(dir, name)
             val doc = dir.createFile("application/octet-stream", unique)
                 ?: throw java.io.IOException("Couldn't create the temp file in your cloud folder.")
-            ctx.contentResolver.openOutputStream(doc.uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+            CloudLibrary.write(ctx, doc) { file.inputStream() }
             file.delete()
             return TempFile(doc.uri, "Cloud", unique)
         }
@@ -54,8 +54,10 @@ object TempStore {
 
     /** Empty the temp folder on the phone and in the cloud. */
     fun clear(ctx: Context, s: SettingsValues) {
+        // Unfinished downloads. First, because the cloud side can take seconds and a song you tap meanwhile
+        // works in here; and not while a download with options is running, which needs its folder.
+        if (Graph.downloads.jobs.value.isEmpty()) runCatching { File(ctx.cacheDir, "dl").deleteRecursively() }
         runCatching { phoneDir(ctx).listFiles()?.forEach { it.deleteRecursively() } }
         runCatching { cloudDir(ctx, s, create = false)?.delete() }
-        runCatching { File(ctx.cacheDir, "dl").deleteRecursively() }   // unfinished downloads
     }
 }

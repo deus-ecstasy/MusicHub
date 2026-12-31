@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MusicHub VERSION 2.1.1 LANGUAGES CXX)
+project(MusicHub VERSION 2.1.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +13,7 @@ add_library(mhcore STATIC
     src/core.h src/core.cpp
     src/async.h
     src/engine.h src/engine.cpp
+    src/songmatch.h src/songmatch.cpp
     src/search.h src/search.cpp
     src/discover.h src/discover.cpp
     src/store.h src/store.cpp
@@ -26,6 +27,7 @@ target_link_libraries(mhcore PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Concurr
 # ---- logic tests (console)
 add_executable(mhtests src/tests.cpp)
 target_link_libraries(mhtests PRIVATE mhcore)
+target_compile_definitions(mhtests PRIVATE TESTDATA="${CMAKE_CURRENT_SOURCE_DIR}/../testdata")
 
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
     return()

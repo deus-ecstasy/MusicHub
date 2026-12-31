@@ -245,8 +245,11 @@ QString move(const QString& path, const QString& root, const QString& category, 
     QDir().mkpath(destDir);
     const QString dest = uniquePath(destDir + "/" + src.fileName());
     if (!QFile::rename(path, dest)) {
-        if (!QFile::copy(path, dest)) throw std::runtime_error("Couldn't move the file (is it open somewhere else?).");
-        QFile::remove(path);
+        const bool copied = QFile::copy(path, dest);
+        if (!copied || !QFile::remove(path)) {
+            if (copied) QFile::remove(dest);            // the old file is stuck: don't leave the song there twice
+            throw std::runtime_error("Couldn't move the file (is it open somewhere else?).");
+        }
     }
     // remove the old Subcategory / Category folders if they're now empty (never the root)
     QDir old = src.absoluteDir();
@@ -356,11 +359,11 @@ void History::removeSearch(const QString& q) { searches_.removeAll(q); save(); }
 void History::clearSearches() { searches_.clear(); save(); }
 void History::addPlay(const QVariantMap& e) {
     if (e.value("title").toString().isEmpty()) return;
-    const QString key = Recommend::artistKey(e.value("artist").toString()) + "|" + Recommend::titleKey(e.value("title").toString());
+    const QString key = SongMatch::songKey(e.value("artist").toString(), e.value("title").toString());
     QVariantList next{e};
     for (const auto& v : plays_) {
         const auto m = v.toMap();
-        if (Recommend::artistKey(m.value("artist").toString()) + "|" + Recommend::titleKey(m.value("title").toString()) != key) next << v;
+        if (SongMatch::songKey(m.value("artist").toString(), m.value("title").toString()) != key) next << v;
         if (next.size() >= 20) break;
     }
     plays_ = next;
@@ -384,10 +387,10 @@ QString save(const QString& dir, const QString& file, const QString& name) {
     }
     return target;
 }
-void clear(const Settings& s) {
+void clear(const Settings& s, bool unfinishedToo) {
     QDir(Paths::localData() + "/temp").removeRecursively();
     if (s.hasCloud()) QDir(s.cloudBase() + "/" + CLOUD_FOLDER).removeRecursively();
-    QDir(Paths::localData() + "/jobs").removeRecursively();
+    if (unfinishedToo) QDir(Paths::localData() + "/jobs").removeRecursively();
 }
 QPair<int, qint64> stats(const Settings& s) {
     int n = 0; qint64 bytes = 0;
@@ -420,17 +423,9 @@ SavedFile save(const SaveTarget& tg, const QString& source, const Track& t) {
 
 namespace Library {
 std::optional<LibTrack> find(const QList<LibTrack>& lib, const QString& artist, const QString& title) {
-    const QString a = Recommend::artistKey(artist), t = Recommend::titleKey(title);
-    if (t.isEmpty()) return std::nullopt;
-    const LibTrack* loose = nullptr;
-    for (const auto& l : lib) {
-        if (Recommend::titleKey(l.title) != t) continue;
-        const QString la = Recommend::artistKey(l.artist);
-        if (la == a) return l;
-        // files named from video titles may spell the artist differently
-        if (!loose && !la.isEmpty() && !a.isEmpty() && (Text::clean(artist).contains(la) || la.contains(a))) loose = &l;
-    }
-    if (loose) return *loose;
+    // (the same version: owning a remix doesn't mean you have the original)
+    const SongMatch::Id want = SongMatch::id(artist, title);
+    for (const auto& l : lib) if (SongMatch::same(SongMatch::id(l.artist, l.title), want)) return l;
     return std::nullopt;
 }
 }
@@ -439,9 +434,10 @@ std::optional<LibTrack> find(const QList<LibTrack>& lib, const QString& artist, 
 namespace ArtStore {
 static QMutex mutex;
 static QCache<QString, QImage> memory(80);
+static QHash<QString, qint64> unreachable;     // looked up while offline: try again in a few minutes
 
 QString key(const QString& artist, const QString& title) {
-    return QCryptographicHash::hash((Recommend::artistKey(artist) + "|" + Recommend::titleKey(title)).toUtf8(),
+    return QCryptographicHash::hash(SongMatch::songKey(artist, title).toUtf8(),
                                     QCryptographicHash::Md5).toHex();
 }
 static QString dir() { const QString d = Paths::localData() + "/art"; QDir().mkpath(d); return d; }
@@ -462,14 +458,15 @@ void saveFromUrl(const QString& artist, const QString& title, const QString& url
     try { saveImage(artist, title, Http::download(url)); } catch (...) {}
 }
 
-QString catalogueArt(const QString& artist, const QString& title) {
+QString catalogueArt(const QString& artist, const QString& title, bool* offline) {
     QString clean = Text::stripFeat(title);
     clean.replace(QRegularExpression(R"(\s+(ft|feat)\.?\s.*$)", QRegularExpression::CaseInsensitiveOption), "");
     clean.replace(QRegularExpression(R"(\s*[(\[].*?[)\]])"), "");
     clean = clean.trimmed();
     const QString term = (artist + " " + clean).trimmed();
     if (term.isEmpty()) return {};
-    const QString main = Text::clean(artist.split(QRegularExpression(R"(\s*(?:&|,| feat\.? | x | and )\s*)")).value(0));
+    const QString main = Text::clean(Recommend::mainArtist(artist));
+    const SongMatch::Id want = SongMatch::id(artist, title);
     auto pick = [&](const QList<std::tuple<QString, QString, QString>>& cands, bool trustTop) -> QString {
         double best = -1; QString bestArt;
         for (int i = 0; i < cands.size(); ++i) {
@@ -478,8 +475,10 @@ QString catalogueArt(const QString& artist, const QString& title) {
             const double ts = Text::sim(Text::stripFeat(t0), clean);
             const QString a = Text::clean(a0);
             const bool artistOk = main.isEmpty() || a.contains(main) || main.contains(a) || Text::sim(a, main) > 0.7;
-            const bool ok = (ts >= 0.55 && artistOk) || (trustTop && i == 0 && ts >= 0.9);   // Deezer's top hit under a group name
-            const double score = ts + (artistOk ? 0.5 : 0.0);
+            // (0.8: "Boy in Luv" must not give "Boy With Luv" its cover; last: Deezer's top hit under a group name)
+            const bool same = SongMatch::same(want, SongMatch::id(a0, t0));
+            const bool ok = same || (ts >= 0.8 && artistOk) || (trustTop && i == 0 && ts >= 0.9);
+            const double score = ts + (artistOk ? 0.5 : 0.0) + (same ? 1.0 : 0.0);
             if (ok && score > best) { best = score; bestArt = art; }
         }
         return bestArt;
@@ -493,7 +492,7 @@ QString catalogueArt(const QString& artist, const QString& title) {
         }
         const QString a = pick(c, false);
         if (!a.isEmpty()) return Search::hiResArt(a);
-    } catch (...) {}
+    } catch (...) { if (offline) *offline = true; }
     try {
         QList<std::tuple<QString, QString, QString>> c;
         for (const auto& v : Http::getObject("https://api.deezer.com/search", {{"q", term}, {"limit", "8"}}).value("data").toArray()) {
@@ -502,7 +501,7 @@ QString catalogueArt(const QString& artist, const QString& title) {
                       o.value("album").toObject().value("cover_big").toString()});
         }
         return pick(c, true);
-    } catch (...) {}
+    } catch (...) { if (offline) *offline = true; }
     return {};
 }
 
@@ -517,9 +516,14 @@ QImage load(const QString& path, const QString& artist, const QString& title) {
     }
     const QString miss = dir() + "/" + k + ".none";
     if (QFileInfo::exists(miss) && QFileInfo(miss).lastModified().msecsTo(QDateTime::currentDateTime()) < 3LL * 86400000) return {};
-    const QString url = catalogueArt(artist, title);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    { QMutexLocker l(&mutex); if (now - unreachable.value(k, 0) < 3 * 60000) return {}; }
+    bool offline = false;
+    const QString url = catalogueArt(artist, title, &offline);
     if (!url.isEmpty()) saveFromUrl(artist, title, url);
     if (img.load(file(artist, title))) return img;
+    // "no cover" is only remembered when the catalogues really answered
+    if (offline || !url.isEmpty()) { QMutexLocker l(&mutex); unreachable.insert(k, now); return {}; }
     QFile m(miss); m.open(QIODevice::WriteOnly); m.close();
     return {};
 }

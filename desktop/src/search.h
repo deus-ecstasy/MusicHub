@@ -5,6 +5,8 @@
 
 #include <QList>
 #include <QRegularExpression>
+#include <functional>
+#include <optional>
 
 struct SearchOutcome {
     QString query;
@@ -15,6 +17,8 @@ struct SearchOutcome {
 
 class Search {
 public:
+    /** track: the catalogue entry, if it has this song. genre: this artist's genre, even when the song itself isn't listed. */
+    struct Lookup { std::optional<Track> track; QString genre; };
     static const QStringList JUNK_WORDS;
     static bool isUrl(const QString& text);
     static double junkPenalty(const QString& candidate, const QString& query);
@@ -35,9 +39,15 @@ public:
     bool isExactMatch(const QString& query, const Track& track) const;
     QList<Track> searchWide(const QString& query, const QList<Track>& best, int limit = 60) const;
     SearchOutcome findSmart(const QString& query) const;
-    /** Pick the best downloadable page for a catalogue track, avoiding censored uploads. */
-    QString resolveSource(const Track& track) const;
+    /** The Apple catalogue's entry for exactly this song: same title, version and artist, and about as long. */
+    Lookup lookup(const QString& artist, const QString& title, double duration) const;
+    static Lookup choose(const QList<Track>& items, const QString& artist, const QString& title, double duration);
+    /** Pick the best downloadable page for a song. Only uploads that really are this song count (songmatch.h);
+     *  of those, the artist's own upload with the right length wins, and censored ones lose. */
+    QString resolveSource(const Track& track) const { return resolveSource(track, [this](const QString& q, int n) { return youtubeSearch(q, n); }); }
+    QString resolveSource(const Track& track, const std::function<QList<Track>(const QString&, int)>& youtube) const;
 
 private:
+    static std::optional<QPair<QString, double>> spotifyDetails(const QString& url);
     static QPair<QString, QString> splitArtistTitle(const QString& raw, const QString& fallbackArtist);
 };

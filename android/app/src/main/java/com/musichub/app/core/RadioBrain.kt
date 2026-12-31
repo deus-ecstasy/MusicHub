@@ -51,15 +51,18 @@ class RadioBrain(private val search: Search, private val random: Random = Random
 
     /** Deezer id of the artist best matching [name], or null. */
     fun artistId(name: String): Long? {
-        val main = Recommend.mainArtist(name)
-        val arr = json("/search/artist", mapOf("q" to main, "limit" to "5")).optJSONArray("data") ?: return null
-        val key = Text.clean(main)
-        for (i in 0 until arr.length()) {
-            val a = arr.getJSONObject(i)
-            val n = Text.clean(a.optString("name"))
-            if (n == key || Text.sim(n, key) > 0.85) return a.optLong("id")
-        }
-        return null
+        val whole = name.trim()
+        val main = Recommend.mainArtist(whole)
+        // "Hall & Oates" is one act, "Drake & Future" are two: try the whole name first
+        return find(whole) ?: if (main != whole) find(main) else null
+    }
+
+    private fun find(name: String): Long? {
+        val arr = json("/search/artist", mapOf("q" to name, "limit" to "5")).optJSONArray("data") ?: return null
+        val key = Text.clean(name)
+        val found = (0 until arr.length()).map { arr.getJSONObject(it) }
+        return (found.firstOrNull { Text.clean(it.optString("name")) == key }
+            ?: found.firstOrNull { Text.sim(Text.clean(it.optString("name")), key) > 0.85 })?.optLong("id")
     }
 
     private fun tracks(arr: JSONArray?, source: String): List<Candidate> {
@@ -141,18 +144,9 @@ class RadioBrain(private val search: Search, private val random: Random = Random
     /** Full song details for downloading/filing: the Apple catalogue entry when it matches
      *  (genre, explicit flag, album art), else the Deezer data. */
     fun toTrack(c: Candidate, fallbackGenre: String): Track {
-        val items = runCatching { search.itunesSearch("${Recommend.mainArtist(c.artist)} ${Recommend.titleKey(c.title)}", 8) }
-            .getOrDefault(emptyList())
-        for (item in items) {
-            val t = search.fromItunes(item)
-            if (Recommend.titleKey(t.title) == Recommend.titleKey(c.title) &&
-                (Recommend.artistKey(c.artist) in Text.clean(t.artist) || Recommend.artistKey(t.artist) == Recommend.artistKey(c.artist))) {
-                t.thumbUrl = Search.thumb(t.artworkUrl)
-                return t
-            }
-        }
-        return Track(title = c.title, artist = c.artist, album = c.album, genre = fallbackGenre, duration = c.duration,
-            artworkUrl = c.cover, thumbUrl = c.cover, explicit = if (c.explicit) "explicit" else "notExplicit",
+        val found = search.lookup(c.artist, c.title, c.duration)
+        return found.track ?: Track(title = c.title, artist = c.artist, album = c.album,
+            genre = found.genre.ifEmpty { fallbackGenre }, duration = c.duration, artworkUrl = c.cover, thumbUrl = c.cover, explicit = if (c.explicit) "explicit" else "notExplicit",
             source = "Deezer")
     }
 }

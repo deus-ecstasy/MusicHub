@@ -4,6 +4,8 @@ import android.app.PendingIntent
 import android.content.Intent
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -23,6 +25,17 @@ class PlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)       // pause when headphones are unplugged
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
+        // A song that can't be played (a broken file, or a cloud song while offline): say so and go on with the next
+        player.addListener(object : Player.Listener {
+            private var inARow = 0
+            override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_READY) inARow = 0 }
+            override fun onPlayerError(error: PlaybackException) {
+                val skip = player.hasNextMediaItem() && ++inARow <= 5      // (offline: don't race through the whole queue)
+                val item = player.currentMediaItem
+                runCatching { Graph.radio.playbackFailed(item?.mediaId, item?.mediaMetadata?.title?.toString().orEmpty(), skip) }
+                if (skip) { player.seekToNextMediaItem(); player.prepare() }
+            }
+        })
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         session = MediaSession.Builder(this, player).setSessionActivity(open).build()

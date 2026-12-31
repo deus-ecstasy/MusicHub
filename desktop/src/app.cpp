@@ -16,10 +16,10 @@
 namespace {
 const QString SEP = QString::fromUtf8(" › ");
 
-QVariantMap candidateMap(const Candidate& c) {
+QVariantMap candidateMap(const Candidate& c, const QString& genre) {
     return {{"title", c.title}, {"artist", c.artist}, {"album", c.album}, {"duration", c.duration}, {"artworkUrl", c.cover},
             {"thumbUrl", c.cover}, {"explicit", c.isExplicit ? "explicit" : "notExplicit"}, {"hasExplicit", c.isExplicit},
-            {"source", "Deezer"}, {"rank", c.rank}, {"display", c.artist + " - " + c.title}};
+            {"source", "Deezer"}, {"genre", genre}, {"rank", c.rank}, {"display", c.artist + " - " + c.title}};
 }
 Candidate candidateFrom(const QVariantMap& m) {
     Candidate c;
@@ -51,6 +51,7 @@ App::App(QObject* parent)
 
 void App::onQuit() {
     radio_.stop();
+    for (const auto& j : jobs_) if (j.cancel) j.cancel->store(true);
     TempStore::clear(settings_);       // you stopped listening: drop songs you didn't keep
 }
 
@@ -62,18 +63,22 @@ void App::startEngine() {
     const qint64 last = settings_.get("ytdlp_last_update").toLongLong();
     const bool due = QDateTime::currentMSecsSinceEpoch() - last > 24LL * 3600 * 1000;
     if (due) settings_.set("ytdlp_last_update", QDateTime::currentMSecsSinceEpoch());
-    runAsync(this, [due] {
-        QString note = due ? Engine::update() : QString();
-        return QPair<QString, QString>(Engine::version(), note);
-    }, [this](const QPair<QString, QString>& r) {
-        engine_ = {{"status", "ready"}, {"version", r.first}, {"note", r.second}};
+    runAsync(this, [] { return Engine::version(); }, [this, due](const QString& v) {
+        engine_ = {{"status", "ready"}, {"version", v}, {"note", ""}};
         emit engineChanged();
+        if (!due) return;
+        // the daily update goes on in the background: you can play songs meanwhile
+        runAsync(this, [] { const QString note = Engine::update(); return QPair<QString, QString>(Engine::version(), note); },
+                 [this](const QPair<QString, QString>& r) {
+            engine_ = {{"status", "ready"}, {"version", r.first}, {"note", r.second}};
+            emit engineChanged();
+        });
     });
 }
 
 void App::updateEngine() {
     engine_["status"] = "updating"; emit engineChanged();
-    runAsync(this, [] { return QPair<QString, QString>(Engine::update(), Engine::version()); },
+    runAsync(this, [] { const QString note = Engine::update(); return QPair<QString, QString>(note, Engine::version()); },
              [this](const QPair<QString, QString>& r) {
                  engine_ = {{"status", "ready"}, {"version", r.second}, {"note", r.first}};
                  settings_.set("ytdlp_last_update", QDateTime::currentMSecsSinceEpoch());
@@ -134,6 +139,7 @@ void App::play(const QStringList& paths, int index, bool shuffle, const QString&
         items << libItem(*t, from);
     }
     if (items.isEmpty()) return;
+    ++playToken_;
     radio_.stop();
     player_.setQueue(items, shuffle ? QRandomGenerator::global()->bounded(int(items.size())) : start, shuffle);
 }
@@ -150,6 +156,8 @@ void App::enqueuePath(const QString& path) { if (auto t = byPath(path)) radio_.e
 void App::recategorize(const QStringList& paths, const QString& category, const QString& subcategory) {
     QList<LibTrack> items;
     for (const auto& p : paths) if (auto t = byPath(p)) items << *t;
+    // Windows won't move a file that's open, so the playing song is closed for a moment
+    if (std::any_of(items.begin(), items.end(), [this](const LibTrack& t) { return t.path == player_.currentId(); })) player_.suspend();
     runAsync(this, [items, category, subcategory] {
         QHash<QString, QString> moved; QStringList failed;
         for (const auto& t : items) {
@@ -159,6 +167,7 @@ void App::recategorize(const QStringList& paths, const QString& category, const 
         return QPair<QHash<QString, QString>, QStringList>(moved, failed);
     }, [this, category, subcategory](const QPair<QHash<QString, QString>, QStringList>& r) {
         playlists_.replace(r.first);
+        radio_.filesChanged(r.first, {});
         // the playing song may have moved: point the queue at the new file
         for (int i = 0; i < player_.count(); ++i) {
             const auto& q = player_.at(i);
@@ -168,6 +177,7 @@ void App::recategorize(const QStringList& paths, const QString& category, const 
                 player_.replaceItem(i, n);
             }
         }
+        player_.resume();
         if (!r.first.isEmpty()) emit message(QString("Moved %1 song%2 to %3 › %4").arg(r.first.size()).arg(r.first.size() == 1 ? "" : "s").arg(category, subcategory));
         if (!r.second.isEmpty()) emit message("Couldn't move: " + r.second.mid(0, 3).join("; "));
         rescan();
@@ -182,6 +192,7 @@ void App::deleteFiles(const QStringList& paths) {
     }
     QSet<QString> ids(gone.begin(), gone.end());
     player_.removeIds(ids);
+    radio_.filesChanged({}, ids);
     playlists_.removeEverywhere(gone);
     if (!gone.isEmpty()) emit message(QString("Moved %1 song%2 to the Recycle Bin").arg(gone.size()).arg(gone.size() == 1 ? "" : "s"));
     if (!failed.isEmpty()) emit message(QString("Couldn't delete %1 file(s) – are they open elsewhere?").arg(failed.size()));
@@ -197,13 +208,14 @@ QString App::artId(const QString& path, const QString& artist, const QString& ti
 }
 
 // ============================================================================ instant play
-void App::playTrack(const QVariantMap& track, const QString& from) { radio_.start(Track::fromMap(track), from); }
+void App::playTrack(const QVariantMap& track, const QString& from) { ++playToken_; radio_.start(Track::fromMap(track), from); }
 void App::enqueue(const QVariantMap& track) { radio_.enqueue(Track::fromMap(track)); }
 
 void App::playArtistRadio(const QString& seed, const QStringList& lean, const QString& label0) {
     const QString label = label0.isEmpty() ? "Artist radio" + SEP + seed : label0;
     const QStringList artists = lean.isEmpty() ? QStringList{seed} : lean;
     const QList<LibTrack> lib = library_;
+    const int token = ++playToken_;
     runAsync(this, [seed, lib]() -> std::optional<Track> {
         QList<LibTrack> mine;
         for (const auto& l : lib) if (Recommend::artistKey(l.artist) == Recommend::artistKey(seed)) mine << l;
@@ -220,7 +232,8 @@ void App::playArtistRadio(const QString& seed, const QStringList& lean, const QS
             if (top.isEmpty()) return std::nullopt;
             return brain.toTrack(Search(), top[QRandomGenerator::global()->bounded(int(top.size()))], "");
         } catch (...) { return std::nullopt; }
-    }, [this, seed, artists, label](const std::optional<Track>& first) {
+    }, [this, seed, artists, label, token](const std::optional<Track>& first) {
+        if (token != playToken_) return;
         if (!first) { emit message("Couldn't find songs by " + seed + " right now."); return; }
         radio_.startSeeded(*first, artists, label);
     });
@@ -233,8 +246,11 @@ void App::playMix(const QVariantMap& mix) {
 
 void App::playCandidate(const QVariantMap& c, const QString& artist) {
     const Candidate cand = candidateFrom(c);
-    runAsync(this, [cand] { return RadioBrain().toTrack(Search(), cand, ""); },
-             [this, artist](const Track& t) { radio_.start(t, "Artist" + SEP + artist); });
+    const QString genre = c.value("genre").toString();
+    const int token = ++playToken_;
+    runAsync(this, [cand, genre] { return RadioBrain().toTrack(Search(), cand, genre); }, [this, artist, token](const Track& t) {
+        if (token == playToken_) radio_.start(t, "Artist" + SEP + artist);
+    });
 }
 
 void App::replay(const QVariantMap& e) {
@@ -245,19 +261,21 @@ void App::replay(const QVariantMap& e) {
     if (lib) { play({lib->path}, 0, false, from); return; }
     Track t; t.title = e.value("title").toString(); t.artist = e.value("artist").toString(); t.album = e.value("album").toString();
     t.artworkUrl = t.thumbUrl = e.value("art").toString();
+    t.duration = e.value("duration").toDouble(); t.sourceUrl = e.value("url").toString(); t.fromPage = !t.sourceUrl.isEmpty();
+    ++playToken_;
     radio_.start(t.autoFolder(), from);
 }
 
 QString App::rowStatus(const QVariantMap& m) const {
-    const QString key = Recommend::artistKey(m.value("artist").toString()) + "|" + Recommend::titleKey(m.value("title").toString());
+    const QString key = SongMatch::songKey(m.value("artist").toString(), m.value("title").toString());
     const QVariant loading = radio_.state().value("loading");
     if (loading.isValid()) {
         const auto l = loading.toMap();
-        if (Recommend::artistKey(l.value("artist").toString()) + "|" + Recommend::titleKey(l.value("title").toString()) == key) return "loading";
+        if (SongMatch::songKey(l.value("artist").toString(), l.value("title").toString()) == key) return "loading";
     }
     if (player_.hasMedia()) {
         const auto cur = player_.current();
-        if (Recommend::artistKey(cur.value("artist").toString()) + "|" + Recommend::titleKey(cur.value("title").toString()) == key) return "playing";
+        if (SongMatch::songKey(cur.value("artist").toString(), cur.value("title").toString()) == key) return "playing";
     }
     return {};
 }
@@ -268,11 +286,14 @@ void App::recordPlay() {
     const auto cur = player_.current();
     const auto it = radio_.items().find(lastPlayId_);
     QString path;
-    if (byPath(lastPlayId_)) path = lastPlayId_;
-    else if (it != radio_.items().end() && it->kept) path = it->kept->path;
+    double duration = 0;                // finds the same recording again
+    const auto lib = byPath(lastPlayId_);
+    if (lib) { path = lastPlayId_; duration = lib->durationMs / 1000.0; }
+    else if (it != radio_.items().end()) { duration = it->track.duration; if (it->kept) path = it->kept->path; }
+    const bool page = it != radio_.items().end() && it->track.fromPage;      // a link or a YouTube result
     history_.addPlay({{"title", cur.value("title")}, {"artist", cur.value("artist")}, {"album", cur.value("album")},
                       {"art", it != radio_.items().end() ? it->track.artworkUrl : QString()}, {"path", path},
-                      {"time", QDateTime::currentMSecsSinceEpoch()}});
+                      {"duration", duration}, {"url", page ? it->track.sourceUrl : QString()}, {"time", QDateTime::currentMSecsSinceEpoch()}});
 }
 
 // ============================================================================ keeping + favorites
@@ -544,7 +565,7 @@ void App::loadArtist(const QString& name) {
              [this, name](const std::optional<ArtistPage>& p) {
         if (!p) { emit artistLoaded(name, {{"ok", false}}); return; }
         QVariantList top, related;
-        for (const auto& c : p->top) top << candidateMap(c);
+        for (const auto& c : p->top) top << candidateMap(c, p->genre);
         for (const auto& r : p->related) related << QVariantMap{{"name", r.name}, {"picture", r.picture}};
         emit artistLoaded(name, {{"ok", true}, {"name", p->name}, {"picture", p->picture}, {"fans", p->fans},
                                  {"top", top}, {"related", related}});
@@ -552,21 +573,24 @@ void App::loadArtist(const QString& name) {
 }
 
 QVariantList App::artistSongs(const QString& name) const {
-    const QString k = Recommend::artistKey(name);
     QVariantList l;
-    for (const auto& t : library_) if (Recommend::artistKey(t.artist) == k || Text::clean(t.artist).contains(k)) l << t.toMap();
+    for (const auto& t : library_) if (SongMatch::isBy(name, t.artist)) l << t.toMap();
     return l;
 }
 
 void App::loadLyrics(const QString& artist, const QString& title, double durationSec) {
-    const QString key = Recommend::artistKey(artist) + "|" + Recommend::titleKey(title);
+    const QString key = songKey(artist, title);
     if (lyricsCache_.contains(key)) { emit lyricsLoaded(key, lyricsCache_.value(key)); return; }
-    runAsync(this, [artist, title, durationSec] { return LyricsSource::fetch(artist, title, durationSec); },
-             [this, key](const Lyrics& l) {
+    runAsync(this, [artist, title, durationSec]() -> Outcome<Lyrics> {
+        Outcome<Lyrics> o;
+        try { o.value = LyricsSource::fetch(artist, title, durationSec); } catch (const std::exception& e) { o.error = friendlyError(e); }
+        return o;
+    }, [this, key](const Outcome<Lyrics>& o) {
+        const Lyrics& l = o.value;
         QVariantList lines;
         for (const auto& x : l.synced) lines << QVariantMap{{"t", x.timeMs}, {"text", x.text}};
         const QVariantMap m{{"key", key}, {"synced", lines}, {"plain", l.plain}, {"empty", l.isEmpty()}};
-        lyricsCache_.insert(key, m);
+        if (o.ok()) lyricsCache_.insert(key, m);     // (a connection problem: try again next time)
         emit lyricsLoaded(key, m);
     });
 }
@@ -595,6 +619,6 @@ void App::clearTemp() {
     for (auto it = radio_.items().begin(); it != radio_.items().end(); ++it) if (it->isTemp()) temp.insert(it.key());
     player_.removeIds(temp);
     radio_.forgetTemp();
-    TempStore::clear(settings_);
+    TempStore::clear(settings_, jobs_.isEmpty());       // (a download that's running keeps its work folder)
     emit message("Temp folder emptied");
 }

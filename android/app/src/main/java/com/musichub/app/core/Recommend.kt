@@ -21,7 +21,18 @@ sealed class HomeSection(val title: String, val subtitle: String = "") {
 class Recommend(private val search: Search) {
     companion object {
         private const val CHART = "https://itunes.apple.com/us/rss/topsongs/limit=50%s/json"
-        private val SPLIT = Regex("""\s*(?:&|,| feat\.? | ft\.? | x | and | with )\s*""", RegexOption.IGNORE_CASE)
+        // (" x " isn't a separator when it ends a name: "Lil Nas X & Jack Harlow")
+        private val SPLIT = Regex("""\s*(?:&|,| feat\.? | ft\.? | x (?!\s*(?:[&,+]|and |with |feat|ft))| and | with )\s*""", RegexOption.IGNORE_CASE)
+        /** One act with a "separator" in its name: cutting these gives you someone else ("Tyler", "Earth"). */
+        private val WHOLE = Regex("""^(?:tyler,? the creator|earth,? wind (?:&|and) fire|simon (?:&|and) garfunkel|mumford (?:&|and) sons|""" +
+            """kool (?:&|and) the gang|years (?:&|and) years|florence (?:\+|&|and) the machine|(?:daryl )?hall (?:&|and) (?:john )?oates|""" +
+            """crosby,? stills(?:,? nash)?(?:,? (?:&|and) (?:nash|young))?|blood,? sweat (?:&|and) tears|emerson,? lake (?:&|and) palmer|""" +
+            """peter,? paul (?:&|and) mary|brooks (?:&|and) dunn|iron (?:&|and) wine|above (?:&|and) beyond|chase (?:&|and) status|""" +
+            """sam (?:&|and) dave|derek (?:&|and) the dominos|echo (?:&|and) the bunnymen|hootie (?:&|and) the blowfish|""" +
+            """the mamas (?:&|and) the papas|kc (?:&|and) the sunshine band|marina (?:&|and) the diamonds|of monsters and men|""" +
+            """coheed and cambria|she (?:&|and) him|aly (?:&|and) aj|chloe x halle|for king (?:&|and|\+) country|""" +
+            """angus (?:&|and) julia stone|nico (?:&|and) vinz|dan (?:&|and|\+) shay|macklemore (?:&|and) ryan lewis)(?=$|[\s,&+])""",
+            RegexOption.IGNORE_CASE)
         private val FT_TAIL = Regex("""(?i)\s+(?:ft|feat)\.?\s.*$""")
         private val EDITION = Regex("""\b(clean|explicit|radio edit|edited)\b""")
         private val PAREN = Regex("""\s*[(\[].*?[)\]]""")
@@ -43,7 +54,7 @@ class Recommend(private val search: Search) {
             "Kids" to (4 to "Kids"), "Holiday" to (8 to "Holiday"),
         )
 
-        fun mainArtist(a: String) = a.split(SPLIT)[0].trim()
+        fun mainArtist(a: String) = a.trim().let { WHOLE.find(it)?.value ?: it.split(SPLIT)[0].trim() }
         fun artistKey(a: String) = Text.clean(mainArtist(a))
         fun titleKey(t: String): String {
             val s = PAREN.replace(FT_TAIL.replace(Text.stripFeat(t), ""), "")
@@ -73,16 +84,8 @@ class Recommend(private val search: Search) {
     }
 
     class Owned(songs: List<Song>) {
-        private val pairs = songs.map { artistKey(it.artist) to titleKey(it.title) }.toSet()
-        private val titles = songs.map { titleKey(it.title) }.toSet()
-        fun has(t: Track): Boolean {
-            val tk = titleKey(t.title)
-            if ((artistKey(t.artist) to tk) in pairs) return true
-            // files named from YouTube titles may spell the artist differently
-            return tk in titles && pairs.any { (a, title) ->
-                a.isNotEmpty() && title == tk && (a in Text.clean(t.artist) || Text.clean(mainArtist(t.artist)) in a)
-            }
-        }
+        private val ids = songs.map { SongMatch.id(it.artist, it.title) }
+        fun has(t: Track): Boolean = SongMatch.id(t.artist, t.title).let { id -> ids.any { SongMatch.same(it, id) } }
     }
 
     private fun json(url: String, params: Map<String, String> = emptyMap()) = JSONObject(Search.httpGet(url, params))
@@ -90,13 +93,12 @@ class Recommend(private val search: Search) {
     fun moreFrom(artist: String, owned: Owned, limit: Int = 10): List<Track> {
         val arr = json("https://itunes.apple.com/search", mapOf("term" to artist, "entity" to "song", "media" to "music",
             "attribute" to "artistTerm", "limit" to "50")).optJSONArray("results") ?: return emptyList()
-        val key = artistKey(artist)
         val out = mutableListOf<Track>(); val seen = HashSet<String>()
         for (i in 0 until arr.length()) {
             val item = arr.getJSONObject(i)
             if (item.optString("kind") != "song") continue
             val t = search.fromItunes(item)
-            if (key.isEmpty() || !(key in Text.clean(t.artist) || artistKey(t.artist) == key)) continue
+            if (!SongMatch.isBy(artist, t.artist)) continue
             if (Search.junkPenalty("${t.title} ${t.album}", "") > 0) continue
             val tk = titleKey(t.title)
             if (tk.isEmpty() || tk in seen || owned.has(t)) continue

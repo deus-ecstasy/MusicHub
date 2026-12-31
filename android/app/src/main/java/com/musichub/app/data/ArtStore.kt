@@ -7,7 +7,9 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.LruCache
 import android.util.Size
+import com.musichub.app.core.Recommend
 import com.musichub.app.core.Search
+import com.musichub.app.core.SongMatch
 import com.musichub.app.core.Text
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -31,6 +33,8 @@ object ArtStore {
     private val locks = HashMap<String, Mutex>()
     private val network = Semaphore(2)            // be gentle with the iTunes API
     private const val RETRY_MS = 3L * 24 * 60 * 60 * 1000
+    private const val OFFLINE_RETRY_MS = 3L * 60 * 1000
+    private val unreachable = java.util.concurrent.ConcurrentHashMap<String, Long>()   // looked up while offline
 
     fun key(artist: String, title: String): String {
         val a = Text.clean(artist.split(Regex("""\s*(?:&|,| feat\.? | ft\.? | x | and | with )\s*""", RegexOption.IGNORE_CASE))[0])
@@ -77,9 +81,12 @@ object ArtStore {
             // look it up in the catalogue (skip if we recently failed)
             val miss = missFile(ctx, k)
             if (miss.exists() && System.currentTimeMillis() - miss.lastModified() < RETRY_MS) return@withLock null
-            val url = network.withPermit { runCatching { catalogueArt(artist, title) }.getOrNull() }
-            if (url != null) runCatching { save(ctx, artist, title, download(url)) }
-            memory.get(k) ?: run { miss.writeText(""); null }
+            if (System.currentTimeMillis() - (unreachable[k] ?: 0L) < OFFLINE_RETRY_MS) return@withLock null
+            // "no cover" is only remembered when the catalogues really answered
+            val answered = runCatching {
+                network.withPermit { catalogueArt(artist, title) }?.let { save(ctx, artist, title, download(it)) }
+            }.isSuccess
+            memory.get(k) ?: run { if (answered) miss.writeText("") else unreachable[k] = System.currentTimeMillis(); null }
         }
     }
 
@@ -101,13 +108,15 @@ object ArtStore {
     }
 
     /** Best-matching cover for "artist - title": Apple catalogue first, then Deezer's public search
-     *  (which has many songs Apple's search API doesn't). Returns an image URL or null. */
+     *  (which has many songs Apple's search API doesn't). Returns an image URL or null; throws when
+     *  nothing was found because a catalogue couldn't be reached. */
     private fun catalogueArt(artist: String, title: String): String? {
         val cleanTitle = Text.stripFeat(title).replace(Regex("""(?i)\s+(ft|feat)\.?\s.*$"""), "")
             .replace(Regex("""\s*[(\[].*?[)\]]"""), "").trim()
         val term = "$artist $cleanTitle".trim()
         if (term.isEmpty()) return null
-        val mainArtist = Text.clean(artist.split(Regex("""\s*(?:&|,| feat\.? | x | and )\s*"""))[0])
+        val mainArtist = Text.clean(Recommend.mainArtist(artist))
+        val want = SongMatch.id(artist, title)
 
         /** candidates: (artist, title, art url) in the service's relevance order */
         fun pick(cands: List<Triple<String, String, String>>, trustTop: Boolean): String? {
@@ -118,28 +127,28 @@ object ArtStore {
                 val a = Text.clean(a0)
                 val artistOk = mainArtist.isEmpty() || mainArtist in a || a in mainArtist || Text.sim(a, mainArtist) > 0.7
                 // Deezer's top hit with the exact title is right even under a group name (e.g. "Huncho Jack")
-                val ok = (titleSim >= 0.55 && artistOk) || (trustTop && i == 0 && titleSim >= 0.9)
-                val score = titleSim + (if (artistOk) 0.5 else 0.0)
+                // (0.8: "Boy in Luv" must not give "Boy With Luv" its cover)
+                val same = SongMatch.same(want, SongMatch.id(a0, t0))
+                val ok = same || (titleSim >= 0.8 && artistOk) || (trustTop && i == 0 && titleSim >= 0.9)
+                val score = titleSim + (if (artistOk) 0.5 else 0.0) + (if (same) 1.0 else 0.0)
                 if (ok && (best == null || score > best!!.first)) best = score to art
             }
             return best?.second
         }
 
-        runCatching {
+        val apple = runCatching {
             val arr = JSONObject(Search.httpGet("https://itunes.apple.com/search",
                 mapOf("term" to term, "entity" to "song", "media" to "music", "limit" to "10"))).optJSONArray("results")
             if (arr != null) pick((0 until arr.length()).map { arr.getJSONObject(it) }.map {
                 Triple(it.optString("artistName"), it.optString("trackName"), it.optString("artworkUrl100"))
             }, trustTop = false)?.let { return Search.hiResArt(it) }
         }
-        return runCatching {
-            val arr = JSONObject(Search.httpGet("https://api.deezer.com/search", mapOf("q" to term, "limit" to "8")))
-                .optJSONArray("data") ?: return null
-            pick((0 until arr.length()).map { arr.getJSONObject(it) }.map {
-                Triple(it.optJSONObject("artist")?.optString("name").orEmpty(), it.optString("title"),
-                    it.optJSONObject("album")?.optString("cover_big").orEmpty())
-            }, trustTop = true)
-        }.getOrNull()
+        val arr = JSONObject(Search.httpGet("https://api.deezer.com/search", mapOf("q" to term, "limit" to "8")))
+            .optJSONArray("data") ?: org.json.JSONArray()
+        return pick((0 until arr.length()).map { arr.getJSONObject(it) }.map {
+            Triple(it.optJSONObject("artist")?.optString("name").orEmpty(), it.optString("title"),
+                it.optJSONObject("album")?.optString("cover_big").orEmpty())
+        }, trustTop = true) ?: apple.exceptionOrNull()?.let { throw it }
     }
 
     private fun download(url: String): ByteArray {

@@ -1,8 +1,8 @@
 package com.musichub.app.data
 
 import android.app.Application
-import com.musichub.app.core.Recommend
 import com.musichub.app.core.Search
+import com.musichub.app.core.SongMatch
 import com.musichub.app.playback.Radio
 import kotlinx.coroutines.CoroutineScope
 
@@ -17,8 +17,7 @@ object Graph {
     lateinit var history: History; private set
 
     @Volatile var library: List<LibTrack> = emptyList(); private set
-    @Volatile private var index: Map<Pair<String, String>, LibTrack> = emptyMap()
-    @Volatile private var byTitle: Map<String, List<LibTrack>> = emptyMap()
+    @Volatile private var ids: List<Pair<SongMatch.Id, LibTrack>> = emptyList()
 
     fun init(app: Application, scope: CoroutineScope) {
         if (::settings.isInitialized) return
@@ -33,20 +32,13 @@ object Graph {
 
     fun setLibrary(list: List<LibTrack>) {
         library = list
-        index = list.associateBy { Recommend.artistKey(it.artist) to Recommend.titleKey(it.title) }
-        byTitle = list.groupBy { Recommend.titleKey(it.title) }
+        ids = list.map { SongMatch.id(it.artist, it.title) to it }
     }
 
-    /** The library copy of a song, if you already have it in your MusicHub folder. */
+    /** The library copy of a song, if you already have it in your MusicHub folder (the same version:
+     *  owning a remix doesn't mean you have the original). */
     fun findInLibrary(artist: String, title: String): LibTrack? {
-        val a = Recommend.artistKey(artist)
-        val t = Recommend.titleKey(title)
-        if (t.isEmpty()) return null
-        index[a to t]?.let { return it }
-        // files named from video titles may spell the artist differently
-        return byTitle[t]?.firstOrNull { lib ->
-            val la = Recommend.artistKey(lib.artist)
-            la.isNotEmpty() && a.isNotEmpty() && (la in com.musichub.app.core.Text.clean(artist) || a in la)
-        }
+        val want = SongMatch.id(artist, title)
+        return ids.firstOrNull { SongMatch.same(it.first, want) }?.second
     }
 }

@@ -4,6 +4,7 @@
 
 #include <QRandomGenerator>
 #include <QUrl>
+#include <utility>
 
 QVariantMap QueueItem::toMap() const {
     return {{"id", id}, {"path", path}, {"title", title}, {"artist", artist}, {"album", album}, {"context", context},
@@ -17,8 +18,12 @@ Player::Player(QObject* parent) : QObject(parent) {
     connect(&player_, &QMediaPlayer::durationChanged, this, &Player::durationChanged);
     connect(&player_, &QMediaPlayer::mediaStatusChanged, this, &Player::onStatus);
     connect(&player_, &QMediaPlayer::errorOccurred, this, [this](QMediaPlayer::Error, const QString& err) {
-        emit message("Couldn't play this song (" + err + "). Skipping.");
-        if (index_ + 1 < count()) load(index_ + 1, true, Auto);
+        const QString what = hasMedia() ? "“" + items_[index_].title + "”" : QString("this song");
+        const bool more = index_ + 1 < count();
+        emit message("Couldn't play " + what + " (" + err + ")." + (more ? " Skipping." : ""));
+        if (more) { load(index_ + 1, true, Failed); return; }
+        ended_ = true;                   // whatever is added next can carry on
+        emit playingChanged();
     });
 }
 
@@ -28,15 +33,40 @@ QVariantList Player::queueList() const {
     return l;
 }
 
+void Player::open(const QString& path) {
+    const QUrl url = QUrl::fromLocalFile(path);
+    if (player_.source() == url) close();     // Qt ignores the same file twice (queued twice, or trying again)
+    player_.setSource(url);
+}
+
+void Player::close() { player_.stop(); player_.setSource(QUrl()); }
+
+void Player::suspend() {
+    if (!hasMedia() || suspended_) return;
+    resumePlaying_ = playing();
+    const qint64 at = player_.position();
+    close();
+    suspended_ = true;
+    resumeAt_ = at;
+}
+
+void Player::resume() {
+    if (!suspended_) return;             // (another song was started meanwhile)
+    suspended_ = false;
+    if (hasMedia()) player_.setSource(QUrl::fromLocalFile(items_[index_].path));   // → onStatus carries on
+}
+
 void Player::load(int i, bool play, int reason) {
     if (i < 0 || i >= items_.size()) return;
+    suspended_ = false;
+    resumeAt_ = -1;
     const QString prevId = currentId();
     const int prevIndex = index_;
     const qint64 prevPos = lastPos_;
     index_ = i;
     ended_ = false;
+    open(items_[i].path);
     lastPos_ = 0;
-    player_.setSource(QUrl::fromLocalFile(items_[i].path));
     if (play) player_.play();
     emit currentChanged();
     updateCover();
@@ -58,6 +88,11 @@ void Player::updateCover() {
 }
 
 void Player::onStatus(QMediaPlayer::MediaStatus s) {
+    if (s == QMediaPlayer::LoadedMedia && resumeAt_ >= 0 && !suspended_) {   // moved file: same spot as before
+        player_.setPosition(std::exchange(resumeAt_, -1));
+        if (resumePlaying_) player_.play();
+        return;
+    }
     if (s != QMediaPlayer::EndOfMedia) return;
     if (repeat_ == 2) { player_.setPosition(0); player_.play(); return; }
     if (index_ + 1 < count()) { load(index_ + 1, true, Auto); return; }
@@ -94,17 +129,11 @@ void Player::insert(int pos, const QueueItem& item) {
 
 void Player::replaceItem(int i, const QueueItem& item) {
     if (i < 0 || i >= count()) return;
-    const bool isCurrent = i == index_;
-    const qint64 pos = player_.position();
-    const bool wasPlaying = playing();
-    items_[i] = item;
+    const int o = int(originalOrder_.indexOf(items_[i].id));
+    if (o >= 0) originalOrder_[o] = item.id;
+    items_[i] = item;                    // (the playing song: suspend() before, resume() after)
     emit queueChanged();
-    if (isCurrent) {
-        player_.setSource(QUrl::fromLocalFile(item.path));
-        player_.setPosition(pos);
-        if (wasPlaying) player_.play();
-        emit currentChanged();
-    }
+    if (i == index_) emit currentChanged();
 }
 
 void Player::removeIds(const QSet<QString>& ids) {
@@ -114,7 +143,7 @@ void Player::removeIds(const QSet<QString>& ids) {
 void Player::togglePlay() {
     if (!hasMedia()) return;
     if (playing()) { player_.pause(); return; }
-    if (ended_) { if (repeat_ == 1 || index_ + 1 >= count()) load(index_ + 1 < count() ? index_ + 1 : 0, true, User); return; }
+    if (ended_) { load(index_ + 1 < count() ? index_ + 1 : 0, true, User); return; }
     player_.play();
 }
 
@@ -132,9 +161,11 @@ void Player::playAt(int i) { if (i >= 0 && i < count()) load(i, true, User); }
 
 void Player::moveItem(int from, int to) {
     if (from == to || from < 0 || to < 0 || from >= count() || to >= count()) return;
-    const QString cur = currentId();
     items_.move(from, to);
-    for (int i = 0; i < count(); ++i) if (items_[i].id == cur) { index_ = i; break; }
+    // follow the playing song by place, not by id: the same song can be in the queue twice
+    if (index_ == from) index_ = to;
+    else if (from < index_ && to >= index_) --index_;
+    else if (from > index_ && to <= index_) ++index_;
     emit queueChanged();
     emit currentChanged();
 }
@@ -142,7 +173,7 @@ void Player::moveItem(int from, int to) {
 void Player::removeAt(int i) {
     if (i < 0 || i >= count()) return;
     if (i == index_) {
-        if (count() == 1) { player_.stop(); items_.clear(); index_ = -1; emit queueChanged(); emit currentChanged(); return; }
+        if (count() == 1) { close(); items_.clear(); index_ = -1; emit queueChanged(); emit currentChanged(); return; }
         items_.removeAt(i);
         load(std::min(i, count() - 1), playing(), User);
         emit queueChanged();

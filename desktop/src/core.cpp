@@ -241,6 +241,7 @@ QVariantMap Track::toMap() const {
             {"source", source}, {"trackNumber", trackNumber}, {"explicit", explicitness}, {"wantClean", wantClean},
             {"channel", channel}, {"tags", tags}, {"thumbUrl", thumbUrl.isEmpty() ? artworkUrl : thumbUrl},
             {"category", category}, {"subcategory", subcategory}, {"display", display()},
+            {"fromPage", fromPage},
             {"hasExplicit", hasExplicitLyrics()}};
 }
 
@@ -254,6 +255,7 @@ Track Track::fromMap(const QVariantMap& m) {
     t.wantClean = m.value("wantClean").toBool(); t.channel = m.value("channel").toString();
     t.tags = m.value("tags").toStringList(); t.thumbUrl = m.value("thumbUrl").toString();
     t.category = m.value("category").toString(); t.subcategory = m.value("subcategory").toString();
+    t.fromPage = m.value("fromPage").toBool();
     return t.autoFolder();
 }
 

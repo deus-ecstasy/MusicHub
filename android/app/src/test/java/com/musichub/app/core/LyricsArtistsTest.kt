@@ -30,7 +30,7 @@ class LyricsArtistsTest {
     }
 
     @Test fun artistPageAndMixes() {
-        val artists = Artists(RadioBrain(Search(null)))
+        val artists = Artists(RadioBrain(Search(null)), Search(null))
         val p = artists.page("Playboi Carti")!!
         println("${p.name}: ${p.fans} fans, top=${p.top.take(3).map { it.title }}, related=${p.related.take(4).map { it.name }}")
         assertTrue(p.picture.startsWith("http") && p.top.size >= 5 && p.related.size >= 5)

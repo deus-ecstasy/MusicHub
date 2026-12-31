@@ -9,7 +9,19 @@
 // ============================================================================ Recommend
 namespace Recommend {
 namespace {
-const QRegularExpression SPLIT(R"(\s*(?:&|,| feat\.? | ft\.? | x | and | with )\s*)", QRegularExpression::CaseInsensitiveOption);
+// (" x " isn't a separator when it ends a name: "Lil Nas X & Jack Harlow")
+const QRegularExpression SPLIT(R"(\s*(?:&|,| feat\.? | ft\.? | x (?!\s*(?:[&,+]|and |with |feat|ft))| and | with )\s*)", QRegularExpression::CaseInsensitiveOption);
+/** One act with a "separator" in its name: cutting these gives you someone else ("Tyler", "Earth"). */
+const QRegularExpression WHOLE(
+    R"(^(?:tyler,? the creator|earth,? wind (?:&|and) fire|simon (?:&|and) garfunkel|mumford (?:&|and) sons|)"
+    R"(kool (?:&|and) the gang|years (?:&|and) years|florence (?:\+|&|and) the machine|(?:daryl )?hall (?:&|and) (?:john )?oates|)"
+    R"(crosby,? stills(?:,? nash)?(?:,? (?:&|and) (?:nash|young))?|blood,? sweat (?:&|and) tears|emerson,? lake (?:&|and) palmer|)"
+    R"(peter,? paul (?:&|and) mary|brooks (?:&|and) dunn|iron (?:&|and) wine|above (?:&|and) beyond|chase (?:&|and) status|)"
+    R"(sam (?:&|and) dave|derek (?:&|and) the dominos|echo (?:&|and) the bunnymen|hootie (?:&|and) the blowfish|)"
+    R"(the mamas (?:&|and) the papas|kc (?:&|and) the sunshine band|marina (?:&|and) the diamonds|of monsters and men|)"
+    R"(coheed and cambria|she (?:&|and) him|aly (?:&|and) aj|chloe x halle|for king (?:&|and|\+) country|)"
+    R"(angus (?:&|and) julia stone|nico (?:&|and) vinz|dan (?:&|and|\+) shay|macklemore (?:&|and) ryan lewis)(?=$|[\s,&+]))",
+    QRegularExpression::CaseInsensitiveOption);
 const QRegularExpression FT_TAIL(R"(\s+(?:ft|feat)\.?\s.*$)", QRegularExpression::CaseInsensitiveOption);
 const QRegularExpression EDITION(R"(\b(clean|explicit|radio edit|edited)\b)");
 const QRegularExpression PAREN(R"(\s*[(\[].*?[)\]])");
@@ -34,7 +46,11 @@ QPair<int, QString> genreFor(const QString& cat, const QString& sub) {
 }
 }  // namespace
 
-QString mainArtist(const QString& a) { return a.split(SPLIT).value(0).trimmed(); }
+QString mainArtist(const QString& a) {
+    const QString t = a.trimmed();
+    const auto whole = WHOLE.match(t);
+    return whole.hasMatch() ? whole.captured() : t.split(SPLIT).value(0).trimmed();
+}
 QString artistKey(const QString& a) { return Text::clean(mainArtist(a)); }
 QString titleKey(const QString& t) {
     QString s = Text::stripFeat(t); s.replace(FT_TAIL, ""); s.replace(PAREN, "");
@@ -75,29 +91,19 @@ QList<QPair<int, QString>> topGenres(const QList<Song>& songs, int n) {
     return out;
 }
 
-Owned::Owned(const QList<Song>& songs) {
-    for (const auto& s : songs) {
-        const QString a = artistKey(s.artist), t = titleKey(s.title);
-        pairs_.insert(a + "|" + t); titles_.insert(t); pairList_.append({a, t});
-    }
-}
+Owned::Owned(const QList<Song>& songs) { for (const auto& s : songs) ids_ << SongMatch::id(s.artist, s.title); }
 
 bool Owned::has(const Track& t) const {
-    const QString tk = titleKey(t.title);
-    if (pairs_.contains(artistKey(t.artist) + "|" + tk)) return true;
-    if (!titles_.contains(tk)) return false;
-    for (const auto& [a, title] : pairList_)
-        if (!a.isEmpty() && title == tk && (Text::clean(t.artist).contains(a) || a.contains(Text::clean(mainArtist(t.artist))))) return true;
-    return false;
+    const SongMatch::Id want = SongMatch::id(t.artist, t.title);
+    return std::any_of(ids_.begin(), ids_.end(), [&](const SongMatch::Id& i) { return SongMatch::same(i, want); });
 }
 
 QList<Track> moreFrom(const Search& s, const QString& artist, const Owned& owned, int limit) {
     const auto items = s.itunesArtistSongs(artist, 50);
-    const QString key = artistKey(artist);
     QList<Track> out; QSet<QString> seen;
     for (const auto& item : items) {
         Track t = s.fromItunes(item);
-        if (key.isEmpty() || !(Text::clean(t.artist).contains(key) || artistKey(t.artist) == key)) continue;
+        if (!SongMatch::isBy(artist, t.artist)) continue;
         if (Search::junkPenalty(t.title + " " + t.album, "") > 0) continue;
         const QString tk = titleKey(t.title);
         if (tk.isEmpty() || seen.contains(tk) || owned.has(t)) continue;
@@ -180,15 +186,22 @@ static QJsonObject deezer(const QString& path, const Http::Params& p = {}) {
     return Http::getObject("https://api.deezer.com" + path, p);
 }
 
-qint64 RadioBrain::artistId(const QString& name) const {
-    const QString main = Recommend::mainArtist(name);
-    const QString key = Text::clean(main);
-    for (const auto& v : deezer("/search/artist", {{"q", main}, {"limit", "5"}}).value("data").toArray()) {
+static qint64 findArtist(const QString& name) {
+    const QString key = Text::clean(name);
+    const QJsonArray found = deezer("/search/artist", {{"q", name}, {"limit", "5"}}).value("data").toArray();
+    for (const bool exact : {true, false}) for (const auto& v : found) {
         const auto a = v.toObject();
         const QString n = Text::clean(a.value("name").toString());
-        if (n == key || Text::sim(n, key) > 0.85) return qint64(a.value("id").toDouble());
+        if (exact ? n == key : Text::sim(n, key) > 0.85) return qint64(a.value("id").toDouble());
     }
     return 0;
+}
+
+qint64 RadioBrain::artistId(const QString& name) const {
+    // "Hall & Oates" is one act, "Drake & Future" are two: try the whole name first
+    const QString whole = name.trimmed(), main = Recommend::mainArtist(whole);
+    const qint64 id = findArtist(whole);
+    return id || main == whole ? id : findArtist(main);
 }
 
 QList<Candidate> RadioBrain::parseTracks(const QJsonArray& arr, const QString& source) {
@@ -274,18 +287,10 @@ std::optional<Candidate> RadioBrain::pick(const QList<Candidate>& pool, const Ta
 }
 
 Track RadioBrain::toTrack(const Search& s, const Candidate& c, const QString& fallbackGenre) const {
-    try {
-        for (const auto& item : s.itunesSearch(Recommend::mainArtist(c.artist) + " " + Recommend::titleKey(c.title), 8)) {
-            Track t = s.fromItunes(item);
-            if (Recommend::titleKey(t.title) == Recommend::titleKey(c.title) &&
-                (Text::clean(t.artist).contains(Recommend::artistKey(c.artist)) || Recommend::artistKey(t.artist) == Recommend::artistKey(c.artist))) {
-                t.thumbUrl = Search::thumb(t.artworkUrl);
-                return t;
-            }
-        }
-    } catch (...) {}
+    const Search::Lookup found = s.lookup(c.artist, c.title, c.duration);
+    if (found.track) return *found.track;
     Track t;
-    t.title = c.title; t.artist = c.artist; t.album = c.album; t.genre = fallbackGenre; t.duration = c.duration;
+    t.title = c.title; t.artist = c.artist; t.album = c.album; t.genre = found.genre.isEmpty() ? fallbackGenre : found.genre; t.duration = c.duration;
     t.artworkUrl = c.cover; t.thumbUrl = c.cover; t.explicitness = c.isExplicit ? "explicit" : "notExplicit"; t.source = "Deezer";
     return t.autoFolder();
 }
@@ -308,6 +313,7 @@ std::optional<ArtistPage> page(const QString& name) {
             p.related.append({o.value("name").toString(), o.value("picture_medium").toString()});
         }
     } catch (...) {}
+    if (!p.top.isEmpty()) p.genre = Search().lookup(p.top.first().artist, p.top.first().title, p.top.first().duration).genre;
     return p;
 }
 
@@ -380,8 +386,7 @@ Lyrics fetch(const QString& artist, const QString& title, double durationSec) {
         Lyrics l = fromJson(Http::getObject("https://lrclib.net/api/get", p));
         if (!l.isEmpty()) return l;
     } catch (...) {}
-    QJsonArray arr;
-    try { arr = Http::getArray("https://lrclib.net/api/search", {{"artist_name", a}, {"track_name", t}}); } catch (...) { return {}; }
+    const QJsonArray arr = Http::getArray("https://lrclib.net/api/search", {{"artist_name", a}, {"track_name", t}});
     const QString tk = Recommend::titleKey(t), ak = Recommend::artistKey(a);
     QList<QJsonObject> matches;
     for (const auto& v : arr) {

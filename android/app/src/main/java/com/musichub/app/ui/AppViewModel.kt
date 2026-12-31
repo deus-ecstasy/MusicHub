@@ -11,6 +11,7 @@ import com.musichub.app.core.HomeSection
 import com.musichub.app.core.Recommend
 import com.musichub.app.core.Search
 import com.musichub.app.core.Song
+import com.musichub.app.core.SongMatch
 import com.musichub.app.core.Track
 import com.musichub.app.data.CloudLibrary
 import com.musichub.app.data.Engine
@@ -90,7 +91,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val history = Graph.history
     val overlays = MutableStateFlow<List<Overlay>>(emptyList())
     private val brain = com.musichub.app.core.RadioBrain(Graph.search)
-    private val artists = com.musichub.app.core.Artists(brain)
+    private val artists = com.musichub.app.core.Artists(brain, Graph.search)
     val homeMixes = MutableStateFlow<List<com.musichub.app.core.Mix>>(emptyList())
     val keeping = MutableStateFlow<Set<String>>(emptySet())
     /** Hold a song (or Quick download): the full download options. */
@@ -157,8 +158,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val s = player.state.value
                 val item = radio.items.value[id]
                 val lib = Graph.library.firstOrNull { it.uri == id } ?: item?.lib
-                history.addPlay(PlayEntry(s.title, s.artist, item?.track?.album ?: lib?.album.orEmpty(),
-                    item?.track?.artworkUrl.orEmpty(), lib?.uri ?: item?.kept?.uri?.toString(), System.currentTimeMillis()))
+                val t = item?.track
+                history.addPlay(PlayEntry(s.title, s.artist, t?.album ?: lib?.album.orEmpty(),
+                    t?.artworkUrl.orEmpty(), lib?.uri ?: item?.kept?.uri?.toString(), System.currentTimeMillis(),
+                    t?.duration ?: ((lib?.durationMs ?: 0) / 1000.0), t?.takeIf { it.fromPage }?.sourceUrl.orEmpty()))
             }
         }
         rescan()
@@ -182,20 +185,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ================================================================== instant play + radio
     /** Tap a song (Home or Search): play it now – from your library if you have it, otherwise
      *  downloaded to the temp folder – and keep the radio going from it. */
-    fun playTrack(track: Track, from: String? = null) = radio.start(track, from)
+    fun playTrack(track: Track, from: String? = null) { lookup?.cancel(); radio.start(track, from) }
+
+    /** Looking a song up before it plays (artist pages, mixes). Tapping something else cancels it, or the
+     *  slower lookup would replace the song you tapped last. */
+    private var lookup: Job? = null
 
     /** Row status for a search/home song. */
     fun rowStatus(t: Track, loading: Track?, currentId: String?): RowStatus {
-        fun same(a: Track) = a === t || (Recommend.artistKey(a.artist) == Recommend.artistKey(t.artist) &&
-            Recommend.titleKey(a.title) == Recommend.titleKey(t.title))
+        fun same(a: Track) = a === t || SongMatch.same(SongMatch.id(a.artist, a.title), SongMatch.id(t.artist, t.title))
         if (loading != null && same(loading)) return RowStatus.Loading
         val cur = currentId?.let { radio.items.value[it]?.track } ?: return RowStatus.Idle
         return if (same(cur)) RowStatus.Playing else RowStatus.Idle
     }
 
     /** Quick song details from an artist-page entry (the full catalogue lookup happens on play). */
-    fun candidateTrack(c: com.musichub.app.core.Candidate) = Track(title = c.title, artist = c.artist, album = c.album,
-        duration = c.duration, artworkUrl = c.cover, thumbUrl = c.cover, explicit = if (c.explicit) "explicit" else "notExplicit",
+    fun candidateTrack(c: com.musichub.app.core.Candidate, genre: String) = Track(title = c.title, artist = c.artist, album = c.album,
+        genre = genre, duration = c.duration, artworkUrl = c.cover, thumbUrl = c.cover, explicit = if (c.explicit) "explicit" else "notExplicit",
         source = "Deezer")
 
     /** Quick download: keep the playing temp song in your MusicHub folder (your default save location). */
@@ -257,23 +263,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun openArtist(name: String) {
         options.value = null
         if (name.isBlank()) return
-        overlays.update { it + Overlay.Artist(com.musichub.app.core.Recommend.mainArtist(name)) }
+        overlays.update { it + Overlay.Artist(name.trim()) }
     }
     fun closeOverlay() { overlays.update { it.dropLast(1) } }
 
     suspend fun artistPage(name: String) = withContext(Dispatchers.IO) { runCatching { artists.page(name) }.getOrNull() }
 
     /** Play a song from an artist page (details looked up first, then instant play + radio). */
-    fun playCandidate(c: com.musichub.app.core.Candidate, artist: String) {
-        viewModelScope.launch {
-            val t = withContext(Dispatchers.IO) { brain.toTrack(c, "") }
+    fun playCandidate(c: com.musichub.app.core.Candidate, artist: String, genre: String) {
+        lookup?.cancel()
+        lookup = viewModelScope.launch {
+            val t = withContext(Dispatchers.IO) { brain.toTrack(c, genre) }
             radio.start(t, from = "Artist › $artist")
         }
     }
 
     /** "Play artist radio" / a Daily Mix: one of their songs, then the radio in their style. */
     fun playArtistRadio(seed: String, artistsToLean: List<String> = listOf(seed), label: String = "Artist radio › $seed") {
-        viewModelScope.launch {
+        lookup?.cancel()
+        lookup = viewModelScope.launch {
             val first = withContext(Dispatchers.IO) {
                 val mine = Graph.library.filter { com.musichub.app.core.Recommend.artistKey(it.artist) == com.musichub.app.core.Recommend.artistKey(seed) }
                 mine.randomOrNull()?.let { lib -> Track(title = lib.title, artist = lib.artist, album = lib.album,
@@ -294,15 +302,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun replay(e: PlayEntry) {
         val lib = e.libUri?.let { u -> Graph.library.firstOrNull { it.uri == u } } ?: Graph.findInLibrary(e.artist, e.title)
         if (lib != null) play(listOf(lib), from = "Home › Jump back in")
-        else radio.start(Track(title = e.title, artist = e.artist, album = e.album, artworkUrl = e.artworkUrl, thumbUrl = e.artworkUrl),
-            from = "Home › Jump back in")
+        else playTrack(Track(title = e.title, artist = e.artist, album = e.album, artworkUrl = e.artworkUrl, thumbUrl = e.artworkUrl,
+            duration = e.duration, sourceUrl = e.pageUrl, source = if (e.pageUrl.isEmpty()) "" else "Web"), from = "Home › Jump back in")
     }
 
     // ------------------------------------------------------------------ lyrics
     private val lyricsCache = HashMap<String, com.musichub.app.core.Lyrics>()
 
     suspend fun lyrics(artist: String, title: String, durationSec: Double): com.musichub.app.core.Lyrics {
-        val key = "${com.musichub.app.core.Recommend.artistKey(artist)}|${com.musichub.app.core.Recommend.titleKey(title)}"
+        val key = SongMatch.songKey(artist, title)
         lyricsCache[key]?.let { return it }
         val l = withContext(Dispatchers.IO) { runCatching { com.musichub.app.core.LyricsSource.fetch(artist, title, durationSec) }.getOrNull() }
             ?: return com.musichub.app.core.Lyrics.NONE          // network problem: try again next time
@@ -352,6 +360,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** [from]: where it's playing from (null = each song's library folder, e.g. "Library › Hip-Hop › Rap"). */
     fun play(list: List<LibTrack>, index: Int = 0, shuffle: Boolean = false, from: String? = null) {
         if (list.isEmpty()) return
+        lookup?.cancel()
         radio.stop()
         player.playQueue(list, if (shuffle) (list.indices).random() else index, shuffle, from)
     }
@@ -404,6 +413,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (moved.isEmpty()) return
         _tracks.value = _tracks.value.map { moved[it.uri] ?: it }
         playlists.replace(moved.mapValues { it.value.uri }.filter { it.key != it.value })
+        radio.filesChanged(moved)
         player.replaceUris(moved)
         rescan()
     }
@@ -442,6 +452,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun afterDelete(uris: Set<String>) {
         if (uris.isEmpty()) return
         player.removeUris(uris)
+        radio.filesChanged(emptyMap(), uris)
         playlists.removeEverywhere(uris)
         _tracks.value = _tracks.value.filter { it.uri !in uris }
         messages.tryEmit("Deleted ${uris.size} song${if (uris.size == 1) "" else "s"}")

@@ -44,6 +44,7 @@ struct Track {
     QString channel;
     QStringList tags;
     QString thumbUrl, category, subcategory;
+    bool fromPage = false;          // you picked this very page (a pasted link or a YouTube result), not a catalogue song
 
     /** Fill category/subcategory from the genre and hints (call after setting the fields). */
     Track& autoFolder();

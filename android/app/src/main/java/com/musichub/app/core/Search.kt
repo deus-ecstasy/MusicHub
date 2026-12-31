@@ -50,6 +50,16 @@ class Search(private val backend: VideoBackend?) {
         private val EDITION_WORDS = Regex("""\b(clean|explicit|radio edit|edited)\b""")
         private val OFFICIAL_SUFFIX = Regex("""(?i)\s*[(\[](official|lyrics?|audio|video|music video|mv|visualizer|hd|4k)[^)\]]*[)\]]""")
 
+        private val SPOTIFY_ARTISTS = Regex("\"artists\":\\s*(\\[[^\\]]*\\])")
+        private val SPOTIFY_DURATION = Regex("\"duration\":\\s*(\\d+)")
+        private val LYRIC = Regex("""\blyrics?\b""", RegexOption.IGNORE_CASE)
+        private val OFFLINE_SIGNS = Regex("""getaddrinfo|Errno|name resolution|resolve host|timed out|Network is unreachable|Connection (refused|reset|aborted)""",
+            RegexOption.IGNORE_CASE)
+        const val OFFLINE = "Couldn't connect. Check your internet connection and try again."
+
+        /** yt-dlp's way of saying there's no connection. */
+        fun isOffline(e: Throwable) = OFFLINE_SIGNS.containsMatchIn(e.message.orEmpty())
+
         fun matches(patterns: List<Regex>, text: String) = patterns.any { it.containsMatchIn(text) }
 
         fun isUrl(text: String) = Regex("""^(https?://|www\.)\S+$""", RegexOption.IGNORE_CASE).matches(text.trim())
@@ -186,16 +196,33 @@ class Search(private val backend: VideoBackend?) {
     }
 
     // ---------------------------------------------------------------------- link search
+    /** Artists and length (seconds) of a Spotify track. The link preview only has the title, and many songs share one. */
+    private fun spotifyDetails(url: String): Pair<String, Double>? {
+        val id = Regex("""/track/([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1) ?: return null
+        return try {
+            val page = httpGet("https://open.spotify.com/embed/track/$id")
+            val names = JSONArray(SPOTIFY_ARTISTS.find(page)!!.groupValues[1])
+            val artist = (0 until names.length()).joinToString(", ") { names.getJSONObject(it).optString("name") }
+            val ms = SPOTIFY_DURATION.find(page)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+            if (artist.isBlank()) null else artist to ms / 1000
+        } catch (_: Exception) { null }
+    }
+
     fun searchByLink(raw: String): List<Track> {
         var url = raw.trim()
         if (!url.lowercase().startsWith("http")) url = "https://$url"
         val host = URL(url).host.lowercase()
 
-        // Spotify: not downloadable directly – read the title and match it
+        // Spotify: not downloadable directly – read which song it is and match it
         if ("spotify.com" in host) {
-            val title = JSONObject(httpGet("https://open.spotify.com/oembed", mapOf("url" to url))).optString("title")
+            val info = JSONObject(httpGet("https://open.spotify.com/oembed", mapOf("url" to url)))
+            val title = info.optString("title")
             if (title.isEmpty()) throw IllegalArgumentException("Couldn't read that Spotify link.")
-            return searchByName(title)
+            val (artist, duration) = spotifyDetails(url) ?: return searchByName(title)      // (an album or playlist link)
+            val found = lookup(artist, title, duration)
+            return listOf(found.track ?: info.optString("thumbnail_url").let { art ->
+                Track(title = title, artist = artist, genre = found.genre, duration = duration, artworkUrl = art, thumbUrl = art, source = "Spotify")
+            })
         }
         // Apple Music / iTunes: look the track id up directly
         if ("music.apple.com" in host || "itunes.apple.com" in host) {
@@ -232,12 +259,14 @@ class Search(private val backend: VideoBackend?) {
             sourceUrl = info.optString("webpage_url").ifEmpty { url },
             source = info.optString("extractor_key").ifEmpty { "Web" }, tags = tags)
 
-        // Enrich with catalogue info (genre, album, cover art) if a confident match exists
+        // Enrich with catalogue info (genre, album, cover art) if this upload is a song from the catalogue
         try {
             val items = itunesSearch("$artist $title", 8).sortedBy { it.optString("trackExplicitness") == "cleaned" }
+            val pageTitle = info.optString("title").ifEmpty { title }
             for (item in items) {
                 val cand = fromItunes(item)
-                if (Text.sim(cand.title, title) > 0.75 && Text.sim(cand.artist, artist) > 0.6) {
+                val v = SongMatch.judge(SongMatch.Want(cand.title, cand.artist, cand.duration, cand.album), pageTitle, uploader, track.duration)
+                if (v != null && v.same) {
                     val genre = track.genre.ifEmpty { cand.genre }
                     val (c, s) = Categorize.categorize(genre, title, artist, tags)
                     track = Track(title = title, artist = artist, album = track.album.ifEmpty { cand.album },
@@ -286,7 +315,7 @@ class Search(private val backend: VideoBackend?) {
         val results = (best ?: searchByName(q)).toMutableList()
         val seen = HashSet<Pair<String, String>>()
         fun key(t: Track) = EDITION_WORDS.replace(Text.clean(Text.stripFeat(t.title)), "").trim() to
-            (if (t.artist.isNotEmpty()) Text.clean(t.artist).split(" ")[0] else "")
+            Recommend.artistKey(t.artist)
         results.forEach { seen.add(key(it)) }
 
         data class Extra(val score: Double, val order: Int, val track: Track)
@@ -325,42 +354,59 @@ class Search(private val backend: VideoBackend?) {
         return SearchOutcome(q, results, false, wide)
     }
 
-    // ---------------------------------------------------------------------- download source
-    /** Pick the best downloadable page for a catalogue track, avoiding censored uploads. */
+    // ---------------------------------------------------------------------- the right song
+    /** [track]: the catalogue entry, or null. [genre]: this artist's genre, even when the song itself isn't listed. */
+    class Lookup(val track: Track?, val genre: String)
+
+    /** The Apple catalogue's entry for exactly this song: same title, version and artist, and about as long. */
+    fun lookup(artist: String, title: String, duration: Double): Lookup {
+        val want = SongMatch.id(artist, title)
+        val name = if (want.tags.isEmpty()) Recommend.titleKey(title) else Text.stripFeat(title)
+        val items = (try { itunesSearch("${Recommend.mainArtist(artist)} $name", 8) } catch (_: Exception) { emptyList() })
+            .map { fromItunes(it) }
+        fun off(t: Track) = if (duration > 0 && t.duration > 0) Math.abs(t.duration - duration) else 0.0
+        val hit = items.filter { SongMatch.same(want, SongMatch.id(it.artist, it.title)) && off(it) <= 10 }
+            .minWithOrNull(compareBy({ off(it) > 3 }, { it.explicit == "cleaned" }, { off(it) }))
+        hit?.let { it.thumbUrl = thumb(it.artworkUrl) }
+        return Lookup(hit, items.firstOrNull { SongMatch.sameArtist(want, SongMatch.id(it.artist, it.title)) }?.genre.orEmpty())
+    }
+
+    /** Pick the best downloadable page for a song. Only uploads that really are this song count (see
+     *  [SongMatch]); of those, the artist's own upload with the right length wins, and censored ones lose. */
     fun resolveSource(track: Track): String {
         if (track.sourceUrl.isNotEmpty()) return track.sourceUrl
+        val want = SongMatch.Want(track.title, track.artist, track.duration, track.album)
         val reference = "${track.artist} ${track.title}"
-        val queries = mutableListOf("${track.artist} - ${track.title} official audio")
-        if (track.wantClean) queries.add(0, "${track.artist} - ${track.title} clean")
-        else if (track.explicit != "notExplicit") queries.add(0, "${track.artist} - ${track.title} explicit")
-        val candidates = mutableListOf<Track>(); val seen = HashSet<String>()
-        for (q in queries) {
-            val found = try { youtubeSearch(q, 8) } catch (_: Exception) { continue }
-            for (c in found) if (seen.add(c.sourceUrl)) candidates += c
-        }
-        if (candidates.isEmpty()) throw NoSuchElementException("No downloadable source found for this song.")
+        val seen = HashSet<String>()
+        var best: Track? = null; var bestScore = 0.0; var rightVersion = false
+        var answered = false; var error: Exception? = null
 
-        val mainArtist = track.artist.lowercase().split(Regex("""\s*(?:&|,| feat\.? | x )\s*"""))[0]
-        fun score(c: Track): Double {
-            var s = Text.sim("${c.artist} ${c.title}", reference)
-            s += 0.3 * Text.sim(c.artist, track.artist)
-            if (track.duration > 0 && c.duration > 0) {
-                val diff = Math.abs(c.duration - track.duration)
-                s += when { diff <= 3 -> 0.6; diff <= 10 -> 0.3; diff > 40 -> -0.4; else -> 0.0 }
+        fun look(query: String, n: Int) {
+            val found = try { youtubeSearch(query, n) } catch (e: Exception) { error = e; return }
+            answered = true
+            for (c in found) {
+                if (!seen.add(c.sourceUrl)) continue
+                val fullTitle = c.tags.firstOrNull() ?: c.title          // untrimmed YouTube title
+                val v = SongMatch.judge(want, fullTitle, c.channel, c.duration) ?: continue
+                var s = v.score
+                val censored = censoredPenalty(fullTitle, reference) > 0
+                val explicit = matches(EXPLICIT_PATTERNS, fullTitle)
+                if (track.hasExplicitLyrics && !v.official && LYRIC.containsMatchIn(fullTitle)) s -= 0.2
+                if (track.wantClean) s += if (censored) 0.3 else if (explicit) -0.3 else 0.0
+                else { if (censored) s -= 0.6; if (explicit) s += 0.2 }
+                if (best == null || s > bestScore) { best = c; bestScore = s; rightVersion = v.same }
             }
-            s -= junkPenalty(c.title, track.title)
-            val fullTitle = c.tags.firstOrNull() ?: c.title          // untrimmed YouTube title
-            // the artist's own channel / "Artist - Topic" / VEVO = official upload
-            val ch = Regex("""(\s*-\s*topic|vevo|official)$""").replace(c.channel.lowercase(), "").trim()
-            if (ch.isNotEmpty() && mainArtist.isNotEmpty() &&
-                (Text.sim(ch, mainArtist) > 0.8 || mainArtist.replace(" ", "") in ch.replace(" ", ""))) s += 0.35
-            val censored = censoredPenalty(fullTitle, reference) > 0
-            val explicit = matches(EXPLICIT_PATTERNS, fullTitle)
-            if (track.hasExplicitLyrics && Regex("""(?i)\blyrics?\b""").containsMatchIn(fullTitle)) s -= 0.2
-            if (track.wantClean) s += if (censored) 0.3 else if (explicit) -0.3 else 0.0
-            else { if (censored) s -= 0.6; if (explicit) s += 0.2 }
-            return s
         }
-        return candidates.maxBy { score(it) }.sourceUrl
+
+        if (track.wantClean) look("${track.artist} - ${track.title} clean", 8)
+        else if (track.explicit != "notExplicit") look("${track.artist} - ${track.title} explicit", 8)
+        look("${track.artist} - ${track.title} official audio", 8)
+        if (!rightVersion) {     // not found (or only as a remix, live …): search more widely
+            look("${Recommend.mainArtist(track.artist)} ${if (want.vers.isEmpty()) Recommend.titleKey(track.title) else track.title}", 15)
+            if (!rightVersion) look("${track.artist} ${track.title} lyrics", 8)
+        }
+        best?.let { return it.sourceUrl }
+        if (!answered) error?.let { throw if (isOffline(it)) java.io.IOException(OFFLINE, it) else it }
+        throw NoSuchElementException("This exact song wasn't found on YouTube.")
     }
 }

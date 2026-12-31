@@ -96,6 +96,8 @@ class Radio(context: Context, private val scope: CoroutineScope) {
 
     private val listener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = onTransition(mediaItem, reason)
+        // (after failed downloads, e.g. no internet for a while, pressing play picks the radio up again)
+        override fun onIsPlayingChanged(isPlaying: Boolean) { if (isPlaying && active) fillAhead(sessionId) }
     }
 
     // ---------------------------------------------------------------------------------- control
@@ -190,7 +192,8 @@ class Radio(context: Context, private val scope: CoroutineScope) {
         while (i < c.mediaItemCount && c.getMediaItemAt(i).mediaId in userQueued) i++
         c.addMediaItem(i.coerceAtMost(c.mediaItemCount), mediaItem(item, "Queue"))
         userQueued += item.mediaId
-        if (c.playbackState == Player.STATE_ENDED) { c.seekTo(i, 0); c.play() }
+        // (nothing left to play, or the last song couldn't be played: carry on with this one)
+        if (c.playbackState == Player.STATE_ENDED || c.playerError != null) { c.seekTo(i, 0); c.prepare(); c.play() }
         refreshUpNext()
     }
 
@@ -208,6 +211,24 @@ class Radio(context: Context, private val scope: CoroutineScope) {
         val saved = withContext(Dispatchers.IO) { Graph.downloader.keep(temp, item.track, toCloud, Graph.settings.value) }
         _items.update { it + (mediaId to item.copy(kept = saved)) }
         return saved
+    }
+
+    /** The player couldn't play this one. It isn't a skip, so the radio doesn't learn from it. */
+    fun playbackFailed(mediaId: String?, title: String, skipping: Boolean) {
+        if (mediaId != null && currentId == mediaId) currentId = null
+        _notices.tryEmit("Couldn't play “${title.ifEmpty { "this song" }}”." + if (skipping) " Skipping." else "")
+    }
+
+    /** Library files got a new uri (old → new) or were deleted: follow them. */
+    fun filesChanged(moved: Map<String, LibTrack>, gone: Set<String> = emptySet()) {
+        _items.update { m ->
+            m.values.filterNot { it.lib != null && it.lib.uri in gone }.map { i ->
+                val kept = i.kept?.takeIf { it.uri.toString() !in gone }
+                i.copy(mediaId = moved[i.mediaId]?.uri ?: i.mediaId, lib = i.lib?.let { moved[it.uri] ?: it },
+                    kept = kept?.let { k -> moved[k.uri.toString()]?.let { SavedFile(Uri.parse(it.uri), k.location, k.displayPath) } ?: k })
+            }.associateBy { it.mediaId }
+        }
+        moved.forEach { (old, t) -> if (userQueued.remove(old)) userQueued += t.uri; if (currentId == old) currentId = t.uri }
     }
 
     /** Called when the temp folder is emptied. */
@@ -272,7 +293,7 @@ class Radio(context: Context, private val scope: CoroutineScope) {
 
     /** Keep [ahead] songs ready after the current one (one download at a time). */
     private fun fillAhead(id: Int) {
-        if (filler?.isActive == true) return
+        if (filler?.isActive == true || _ui.value.loading != null) return     // (the song you tapped comes first)
         filler = scope.launch(Dispatchers.Main) {
             var failures = 0
             while (id == sessionId && upcoming() < ahead() && failures < 4) {
