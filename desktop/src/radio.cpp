@@ -3,6 +3,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <utility>
 
 namespace {
 const QString SEP = QString::fromUtf8(" › ");
@@ -34,14 +35,20 @@ RadioItem prepare(Track track, const Snapshot& s, const CancelToken& cancel, con
 Radio::Radio(Settings* settings, Player* player, std::function<QList<LibTrack>()> library, QObject* parent)
     : QObject(parent), settings_(settings), player_(player), library_(std::move(library)) {
     connect(player_, &Player::transitioned, this, &Radio::onTransition);
-    connect(player_, &Player::playingChanged, this, [this] { if (player_->playing()) topUp(); });
+    connect(player_, &Player::playingChanged, this, [this] { if (player_->playing()) { skipPaused_ = false; topUp(); } });
+    connect(player_, &Player::nothingNext, this, &Radio::skipWhenReady);
+    connect(player_, &Player::queueChanged, this, &Radio::playIfSkipping);
+    connect(player_, &Player::wentBack, this, &Radio::cancelSkip);
     // "songs downloaded ahead" went up: top up straight away
     connect(settings_, &Settings::changed, this, [this](const QString& key) { if (key == "radio_ahead") fillAhead(session_); });
 }
 
 QVariantMap Radio::state() const {
     return {{"active", active_}, {"loading", loading_ ? loading_->toMap() : QVariant()}, {"progress", progress_},
-            {"status", status_}, {"upNext", upNext_ ? upNext_->display() : QString()}, {"preparingNext", preparingNext_}};
+            {"status", status_}, {"upNext", upNext_ ? upNext_->display() : QString()}, {"preparingNext", preparingNext_},
+            {"skipping", skipping_}, {"fetching", fetches_.isEmpty() ? QVariant() : fetches_.first().track.toMap()},
+            {"fetchProgress", fetches_.isEmpty() ? 0.0 : fetches_.first().progress},
+            {"fetchStatus", fetches_.isEmpty() ? QString() : fetches_.first().status}};
 }
 
 QVariantMap Radio::itemsMap() const {
@@ -118,10 +125,43 @@ void Radio::stop() {
     ++session_;
     if (cancel_) cancel_->store(true);
     filling_ = false;
-    if (active_ || loading_) {
+    fetches_.removeIf([this](const Fetch& f) { return f.id == fillFetch_; });
+    if (active_ || loading_ || skipping_) {
         active_ = false;
-        setState([&] { loading_.reset(); status_.clear(); upNext_.reset(); preparingNext_ = false; });
+        setState([&] { loading_.reset(); status_.clear(); upNext_.reset(); preparingNext_ = false; skipping_ = false; });
     }
+}
+
+// ---------------------------------------------------------------------------- skipping ahead of the downloads
+void Radio::fetchStarted(int id, const Track& track) {
+    setState([&] { Fetch f; f.id = id; f.track = track; fetches_ << f; });
+}
+
+void Radio::fetchProgress(int id, double p, const QString& msg) {
+    for (auto& f : fetches_) if (f.id == id) { f.progress = p; f.status = msg; if (skipping_) emit stateChanged(); }
+}
+
+void Radio::skipWhenReady() {
+    if (loading_ || skipping_) return;                 // already on its way
+    if (!active_ && fetches_.isEmpty()) return;        // the end of your queue
+    skipPos_ = player_->position();
+    skipPaused_ = player_->paused();
+    setState([&] { skipping_ = true; });
+    if (active_) topUp();
+}
+
+void Radio::cancelSkip() { if (skipping_) setState([&] { skipping_ = false; }); }
+
+/** Something joined the queue: if a skip is waiting, go to it. */
+void Radio::playIfSkipping() {
+    // (paused since you skipped: go to the song, but leave it paused)
+    if (skipping_ && upcoming() > 0) player_->jump(player_->currentIndex() + 1, skipPaused_ || !player_->paused());
+}
+
+void Radio::skipFailed(const QString& why) {
+    if (!skipping_ || filling_ || !fetches_.isEmpty()) return;      // something else is still coming
+    cancelSkip();
+    if (!why.isEmpty()) emit notice(why);
 }
 
 void Radio::fillAhead(int session) {
@@ -139,6 +179,8 @@ void Radio::fillAhead(int session) {
                  QStringList seen; };   // every catalogue entry looked at, so none comes back as a repeat
     const QList<Candidate> pool = pool_; const QString poolArtist = poolArtist_; const QSet<QString> exclude = exclude_;
     const Track anchor = anchor_; const Taste taste = taste_; const CancelToken cancel = cancel_;
+    const int fetch = fillFetch_ = ++fetchIds_;
+    const QPointer<Radio> self(this);
     runAsync(this, [=]() -> Job {
         Job j{pool, poolArtist, {}, {}, {}};
         try {
@@ -168,32 +210,47 @@ void Radio::fillAhead(int session) {
                 if (!exclude.contains(keyOf(t.artist, t.title))) j.pick = t;   // not already played or queued
             }
             if (!j.pick) { if (!j.seen.isEmpty()) j.error = "only repeats"; return j; }   // repeats: excluded now, try again
-            j.item = prepare(*j.pick, snap, cancel, {});
+            const Track pick = *j.pick;
+            QMetaObject::invokeMethod(self.data(), [self, session, fetch, pick] {
+                if (self && self->session_ == session) self->fetchStarted(fetch, pick);
+            }, Qt::QueuedConnection);
+            j.item = prepare(pick, snap, cancel, [self, fetch](double p, const QString& msg) {
+                QMetaObject::invokeMethod(self.data(), [self, fetch, p, msg] { if (self) self->fetchProgress(fetch, p, msg); },
+                                          Qt::QueuedConnection);
+            });
         } catch (const CancelledError&) { j.error = "cancelled"; }
           catch (const std::exception& e) { j.error = friendlyError(e); }
         return j;
-    }, [this, session](const Job& j) {
+    }, [this, session, fetch](const Job& j) {
         qInfo().noquote() << "radio: pool" << j.pool.size() << "pick" << (j.pick ? j.pick->display() : QString("-"))
                           << (j.item ? "ready" : "not ready") << j.error;
         // From an older radio (you started another song meanwhile): drop it. stop() already reset
         // filling_ for that radio, and the new one may be downloading right now.
         if (session != session_) return;
         filling_ = false;
+        fetchDone(fetch);
         if (!active_) return;
         pool_ = j.pool; poolArtist_ = j.poolArtist;
         for (const auto& k : j.seen) exclude_.insert(k);
         if (j.pick) { exclude_.insert(keyOf(j.pick->artist, j.pick->title)); }
         if (!j.pick && j.error.isEmpty()) {          // nothing left to pick
             setState([&] { preparingNext_ = false; if (upcoming() == 0) status_ = "No more songs found for this radio."; });
+            skipFailed("No more songs found for this radio.");
             return;
         }
-        if (!j.item) { ++failures_; setState([&] { preparingNext_ = false; }); fillAhead(session); return; }
+        if (!j.item) {
+            ++failures_;
+            setState([&] { preparingNext_ = false; });
+            fillAhead(session);                      // another try, unless that was the last one
+            skipFailed(j.pick ? "Couldn't get the next song: " + j.error : "Couldn't find a next song right now. Try again in a moment.");
+            return;
+        }
         failures_ = 0;
         reg(*j.item);
         recentArtists_ << j.pick->artist;
-        player_->append(queueItem(*j.item, radioLabel_));
+        preparingNext_ = false;
+        player_->append(queueItem(*j.item, radioLabel_));       // (plays right away if you skipped to it)
         setState([&] {
-            preparingNext_ = false;
             const int i = player_->currentIndex() + 1;
             if (i < player_->count()) { auto it = items_.find(player_->at(i).id); if (it != items_.end()) upNext_ = it->track; }
         });
@@ -203,6 +260,11 @@ void Radio::fillAhead(int session) {
 
 void Radio::onTransition(const QString& prevId, const QString& newId, int reason, qint64 prevPos, int prevIndex, int newIndex) {
     Q_UNUSED(newId);
+    if (std::exchange(skipping_, false)) {
+        emit stateChanged();
+        // you'd had enough when you pressed skip, not when the next song was ready
+        if (reason != Player::Replaced && newIndex > prevIndex) { reason = Player::User; prevPos = skipPos_; }
+    }
     if (!active_ || loading_) return;    // (still the old queue: don't let it steer the new radio)
     auto prev = items_.find(prevId);
     if (prev != items_.end() && reason != Player::Replaced) {
@@ -232,12 +294,21 @@ void Radio::enqueue(const Track& track) {
     const Snapshot snap{library_(), settings_->get("default_format").toString(), settings_->get("default_bitrate").toString(),
                         TempStore::dir(*settings_)};
     if (!Library::find(snap.library, track.artist, track.title)) emit notice("Getting “" + track.title + "” for your queue…");
-    runAsync(this, [track, snap]() -> Outcome<RadioItem> {
+    const int fetch = ++fetchIds_;
+    fetchStarted(fetch, track);
+    const QPointer<Radio> self(this);
+    runAsync(this, [track, snap, self, fetch]() -> Outcome<RadioItem> {
         Outcome<RadioItem> o;
-        try { o.value = prepare(track, snap, newToken(), {}); } catch (const std::exception& e) { o.error = friendlyError(e); }
+        try {
+            o.value = prepare(track, snap, newToken(), [self, fetch](double p, const QString& msg) {
+                QMetaObject::invokeMethod(self.data(), [self, fetch, p, msg] { if (self) self->fetchProgress(fetch, p, msg); },
+                                          Qt::QueuedConnection);
+            });
+        } catch (const std::exception& e) { o.error = friendlyError(e); }
         return o;
-    }, [this, track](const Outcome<RadioItem>& o) {
-        if (!o.ok()) { emit notice("Couldn't add “" + track.title + "”: " + o.error); return; }
+    }, [this, track, fetch](const Outcome<RadioItem>& o) {
+        fetchDone(fetch);
+        if (!o.ok()) { emit notice("Couldn't add “" + track.title + "”: " + o.error); skipFailed({}); return; }
         reg(o.value);
         insertQueued(o.value);
         emit notice("Added “" + track.title + "” to the queue");

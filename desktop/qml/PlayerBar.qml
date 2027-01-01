@@ -7,7 +7,9 @@ Rectangle {
     id: bar
     implicitHeight: 92
     readonly property var cur: player.current
-    readonly property var loading: radio.state.loading || null
+    // a song on its way: the one you tapped, or the next one if you skipped before it was ready
+    readonly property bool skipping: !!radio.state.skipping
+    readonly property var loading: radio.state.loading || (skipping ? (radio.state.fetching || { title: "Next song" }) : null)
     readonly property var item: cur.id ? radio.items[cur.id] : undefined
     readonly property string libPath: { app.favorites; radio.items; app.tracks; return cur.id ? app.libraryPathFor(cur.id) : "" }
     readonly property bool fav: libPath !== "" && !!app.favorites[libPath]
@@ -15,8 +17,9 @@ Rectangle {
     color: player.hasMedia && !loading ? mix(Theme.bar, player.coverColor, Theme.dark ? 0.5 : 0.25) : Theme.bar
     Behavior on color { ColorAnimation { duration: 600 } }
 
-    // progress along the top edge while a tapped song downloads
-    Rectangle { visible: !!bar.loading; anchors.top: parent.top; height: 2; width: parent.width * radio.state.progress; color: Theme.neon }
+    // progress along the top edge while that song downloads
+    Rectangle { visible: !!bar.loading; anchors.top: parent.top; height: 2; color: Theme.neon
+                width: parent.width * (bar.skipping ? radio.state.fetchProgress : radio.state.progress) }
 
     RowLayout {
         anchors.fill: parent
@@ -42,7 +45,7 @@ Rectangle {
                 MarqueeText {   // where it's playing from, e.g. "Library › Hip-Hop › Underground"
                     Layout.fillWidth: true
                     visible: text !== ""
-                    text: bar.loading ? "" : (bar.cur.context || (radio.state.active ? "Radio" : ""))
+                    text: bar.skipping ? "Skipping to" : bar.loading ? "" : (bar.cur.context || (radio.state.active ? "Radio" : ""))
                     color: Theme.neon; font.pixelSize: 11; font.weight: Font.DemiBold
                 }
                 MarqueeText {
@@ -52,14 +55,16 @@ Rectangle {
                 }
                 MarqueeText {
                     Layout.fillWidth: true
-                    text: bar.loading ? (radio.state.status || "Getting your song…") : (bar.cur.artist || "")
+                    text: bar.skipping ? (radio.state.fetchStatus || (radio.state.fetching ? "Getting it ready…" : "Picking the next song…"))
+                        : bar.loading ? (radio.state.status || "Getting your song…") : (bar.cur.artist || "")
                     color: Theme.muted; font.pixelSize: 12
                     MouseArea { anchors.fill: parent; enabled: !bar.loading && !!bar.cur.artist; cursorShape: Qt.PointingHandCursor
                                 onClicked: Theme.openArtist(bar.cur.artist) }
                 }
             }
             BusyIndicator { visible: !!bar.loading; running: visible; width: 28; height: 28 }
-            IconButton { visible: !!bar.loading; icon: "close"; size: 34; tip: "Cancel"; onClicked: radio.stop() }
+            IconButton { visible: !!bar.loading; icon: "close"; size: 34; tip: bar.skipping ? "Stay on this song" : "Cancel"
+                         onClicked: bar.skipping ? radio.cancelSkip() : radio.stop() }
             IconButton {   // ☆ Favorite (a temp song is kept first)
                 visible: !bar.loading && (bar.libPath !== "" || !!(bar.item && bar.item.temp))
                 icon: bar.fav ? "star" : "starOutline"; color: bar.fav ? Theme.neon : Theme.muted
@@ -92,7 +97,8 @@ Rectangle {
                 IconButton { icon: "prev"; size: 40; tip: "Previous (Ctrl+←)"; onClicked: player.previous() }
                 IconButton { icon: player.playing ? "pause" : "play"; size: 46; filled: true; fillColor: Theme.dark ? "white" : Theme.text
                              color: Theme.dark ? "black" : "white"; tip: "Play/pause (Space)"; onClicked: player.togglePlay() }
-                IconButton { icon: "next"; size: 40; tip: "Next (Ctrl+→)"; onClicked: player.next() }
+                IconButton { icon: "next"; size: 40; busy: bar.skipping; onClicked: player.next()
+                             tip: bar.skipping ? "Plays as soon as it's downloaded" : "Next (Ctrl+→)" }
                 IconButton { icon: player.repeat === 2 ? "repeatOne" : "repeat"; size: 36
                              color: player.repeat ? Theme.neon : Theme.muted; tip: ["Repeat off", "Repeat all", "Repeat one"][player.repeat]
                              onClicked: player.cycleRepeat() }

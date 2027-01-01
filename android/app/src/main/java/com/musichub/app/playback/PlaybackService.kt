@@ -38,7 +38,8 @@ class PlaybackService : MediaSessionService() {
         })
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        session = MediaSession.Builder(this, player).setSessionActivity(open).build()
+        val controls = SessionPlayer(player) { runCatching { Graph.radio.skipWhenReady() } }
+        session = MediaSession.Builder(this, controls).setSessionActivity(open).build()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session

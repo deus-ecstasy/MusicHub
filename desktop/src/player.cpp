@@ -150,9 +150,11 @@ void Player::togglePlay() {
 void Player::next() {
     if (index_ + 1 < count()) load(index_ + 1, true, User);
     else if (repeat_ == 1 && count() > 0) load(0, true, User);
+    else emit nothingNext();
 }
 
 void Player::previous() {
+    emit wentBack();
     if (player_.position() > 3000 || index_ <= 0) { player_.setPosition(0); if (!playing()) player_.play(); return; }
     load(index_ - 1, true, User);
 }

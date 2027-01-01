@@ -28,6 +28,7 @@ Start menu and on the taskbar (the icon is kept in `%APPDATA%\MusicHub`, so it s
   advance so there's no gap: 1–5 songs (Settings › Temp folder, 2 by default). More lets you skip quickly
   without waiting, but takes more space. Songs you finish count for more; songs you skip in the first 30 seconds
   count against that artist. If a pick is already in your library, it plays your copy instead.
+  If you skip before the next song is ready, the player shows it downloading and switches to it as soon as it's done.
 * **Quick download** (in the player) keeps the playing song in your library, using
   Settings › *Quick download saves to* (This PC, Cloud, or Ask).
 * **Right-click** any song (or the Quick download button) for Play, Add to queue, ★ Favorite,

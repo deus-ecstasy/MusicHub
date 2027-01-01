@@ -81,7 +81,20 @@ class Search(private val backend: VideoBackend?) {
         fun mainArtist(artist: String) = artist.lowercase().split(ARTIST_SPLIT)[0]
 
         // ------------------------------------------------------------------ http
+        /** Deezer takes about 50 questions in 5 seconds. Past that it answers "Quota limit exceeded" with a normal
+         *  status, which looks like "nothing found": ask again a little later instead. */
         fun httpGet(url: String, params: Map<String, String> = emptyMap()): String {
+            repeat(3) {
+                val body = httpGetOnce(url, params)
+                if (!isBusy(body)) return body
+                Thread.sleep(1500)
+            }
+            return httpGetOnce(url, params).also { if (isBusy(it)) throw java.io.IOException("The song catalogue is busy. Try again in a moment.") }
+        }
+
+        internal fun isBusy(body: String) = body.length < 300 && "\"Quota limit exceeded\"" in body
+
+        private fun httpGetOnce(url: String, params: Map<String, String>): String {
             val q = params.entries.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" }
             val conn = URL(if (q.isEmpty()) url else "$url?$q").openConnection() as HttpURLConnection
             conn.connectTimeout = 10_000; conn.readTimeout = 10_000

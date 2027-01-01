@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.musichub.app.core.Candidate
@@ -47,6 +48,10 @@ data class RadioUi(
     val upNext: Track? = null,         // the next song (ready or still downloading)
     val preparingNext: Boolean = false,
     val error: String? = null,
+    val skipping: Boolean = false,     // you skipped, and the next song isn't ready yet
+    val fetching: Track? = null,       // the song being downloaded for the queue
+    val fetchProgress: Float = 0f,
+    val fetchStatus: String = "",
 )
 
 /**
@@ -98,6 +103,8 @@ class Radio(context: Context, private val scope: CoroutineScope) {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = onTransition(mediaItem, reason)
         // (after failed downloads, e.g. no internet for a while, pressing play picks the radio up again)
         override fun onIsPlayingChanged(isPlaying: Boolean) { if (isPlaying && active) fillAhead(sessionId) }
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) { controller?.let { playIfSkipping(it) } }
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { if (playWhenReady) skipPaused = false }
     }
 
     // ---------------------------------------------------------------------------------- control
@@ -145,6 +152,7 @@ class Radio(context: Context, private val scope: CoroutineScope) {
         sessionId++
         session?.cancel(); filler?.cancel(); ticker?.cancel()
         synchronized(processes) { processes.forEach { Engine.cancel(it) }; processes.clear() }
+        fetches.clear()
         if (_ui.value != RadioUi()) _ui.value = RadioUi()
         controller?.let { c ->
             controller = null
@@ -153,6 +161,64 @@ class Radio(context: Context, private val scope: CoroutineScope) {
     }
 
     fun dismissError() { if (_ui.value.error != null) _ui.value = RadioUi() }
+
+    // ------------------------------------------------------------------- skipping ahead of the downloads
+    /** A song being downloaded for the queue. */
+    private class Fetch(val track: Track) {
+        @Volatile var progress = 0f
+        @Volatile var status = ""
+    }
+    private val fetches = ArrayList<Fetch>()       // oldest first
+    private var skipPos = 0L                       // how far into the song you were when you skipped
+    private var skipPaused = false                 // the music was already paused when you skipped
+
+    /** Skip was pressed but the next song isn't ready: show it downloading and play it as soon as it is. */
+    fun skipWhenReady() {
+        val c = controller ?: return
+        if (_ui.value.loading != null || _ui.value.skipping) return     // already on its way
+        if (!active && fetches.isEmpty()) return                        // the end of your queue
+        if (active && upcoming() > 0) { c.seekTo(c.currentMediaItemIndex + 1, 0); return }   // (shuffle: one is ready after all)
+        skipPos = c.currentPosition
+        skipPaused = !c.playWhenReady
+        _ui.update { it.copy(skipping = true) }
+        showFetch()
+        if (active) fillAhead(sessionId)
+    }
+
+    fun cancelSkip() { if (_ui.value.skipping) _ui.update { it.copy(skipping = false) } }
+
+    /** Something joined the queue: if a skip is waiting, go to it. */
+    private fun playIfSkipping(c: MediaController): Boolean {
+        val index = c.currentMediaItemIndex + 1
+        if (!_ui.value.skipping || index >= c.mediaItemCount) return false
+        val play = skipPaused || c.playWhenReady       // (paused since you skipped: go to the song, but leave it paused)
+        c.seekTo(index, 0); c.prepare()
+        if (play) c.play()
+        return true
+    }
+
+    private fun skipFailed(why: String) {
+        if (!_ui.value.skipping || fetches.isNotEmpty()) return         // (something else is still coming)
+        cancelSkip()
+        if (why.isNotEmpty()) _notices.tryEmit(why)
+    }
+
+    /** [prepare] a song for the queue, showing its progress if you skip before it's ready. */
+    private suspend fun fetchNext(track: Track): RadioItem {
+        val f = Fetch(track)
+        fetches += f; showFetch()
+        try {
+            return prepare(track) { p, msg ->
+                f.progress = p; f.status = msg
+                _ui.update { if (it.skipping && it.fetching === track) it.copy(fetchProgress = p, fetchStatus = msg) else it }
+            }
+        } finally { fetches -= f; showFetch() }
+    }
+
+    private fun showFetch() {
+        val f = fetches.firstOrNull()
+        _ui.update { it.copy(fetching = f?.track, fetchProgress = f?.progress ?: 0f, fetchStatus = f?.status.orEmpty()) }
+    }
 
     // ---------------------------------------------------------------------------------- queue
     private val userQueued = HashSet<String>()
@@ -167,11 +233,14 @@ class Radio(context: Context, private val scope: CoroutineScope) {
             val owned = Graph.findInLibrary(track.artist, track.title)
             if (owned == null) _notices.tryEmit("Getting “${track.title}” for your queue…")
             try {
-                val item = prepare(track) { _, _ -> }
-                insertQueued(c, item)
+                val item = fetchNext(track)
+                insertQueued(controller(), item)
                 _notices.tryEmit("Added “${track.title}” to the queue")
             } catch (e: CancellationException) { throw e }
-            catch (e: Throwable) { _notices.tryEmit("Couldn't add “${track.title}”: ${friendly(e)}") }
+            catch (e: Throwable) {
+                _notices.tryEmit("Couldn't add “${track.title}”: ${friendly(e)}")
+                if (filler?.isActive != true) skipFailed("")
+            }
         }
     }
 
@@ -193,7 +262,7 @@ class Radio(context: Context, private val scope: CoroutineScope) {
         c.addMediaItem(i.coerceAtMost(c.mediaItemCount), mediaItem(item, "Queue"))
         userQueued += item.mediaId
         // (nothing left to play, or the last song couldn't be played: carry on with this one)
-        if (c.playbackState == Player.STATE_ENDED || c.playerError != null) { c.seekTo(i, 0); c.prepare(); c.play() }
+        if (!playIfSkipping(c)) if (c.playbackState == Player.STATE_ENDED || c.playerError != null) { c.seekTo(i, 0); c.prepare(); c.play() }
         refreshUpNext()
     }
 
@@ -296,10 +365,13 @@ class Radio(context: Context, private val scope: CoroutineScope) {
         if (filler?.isActive == true || _ui.value.loading != null) return     // (the song you tapped comes first)
         filler = scope.launch(Dispatchers.Main) {
             var failures = 0
+            var problem = ""
             while (id == sessionId && upcoming() < ahead() && failures < 4) {
-                val choice = withContext(Dispatchers.IO) { runCatching { chooseNext() }.getOrNull() }
+                val chosen = withContext(Dispatchers.IO) { runCatching { chooseNext() } }
                 if (id != sessionId) break                     // you started something else meanwhile
+                val choice = chosen.getOrNull()
                 if (choice == null) {
+                    problem = chosen.exceptionOrNull()?.let { friendly(it) }.orEmpty()
                     if (upcoming() == 0) _ui.update { it.copy(status = "No more songs found for this radio.") }
                     break
                 }
@@ -310,12 +382,12 @@ class Radio(context: Context, private val scope: CoroutineScope) {
                 recentArtists += next.artist
                 _ui.update { it.copy(preparingNext = true, upNext = it.upNext ?: next) }
                 try {
-                    val item = prepare(next) { _, _ -> }
+                    val item = fetchNext(next)
                     if (id != sessionId) break
                     val c = controller()
                     c.addMediaItem(mediaItem(item, radioLabel))
-                    // the queue ran dry while this was downloading: carry on now
-                    if (c.playbackState == Player.STATE_ENDED || (c.playbackState == Player.STATE_IDLE && upcoming() == 1)) {
+                    // you skipped to it, or the queue ran dry while this was downloading: carry on now
+                    if (!playIfSkipping(c)) if (c.playbackState == Player.STATE_ENDED || (c.playbackState == Player.STATE_IDLE && upcoming() == 1)) {
                         c.seekTo(c.mediaItemCount - 1, 0); c.prepare(); c.play()
                     }
                     failures = 0
@@ -326,12 +398,17 @@ class Radio(context: Context, private val scope: CoroutineScope) {
                     // new radio has its own lists now, so leave them alone.
                     if (id != sessionId) break
                     failures++
+                    problem = friendly(e)
                     val i = recentArtists.lastIndexOf(next.artist)
                     if (i >= 0) recentArtists.removeAt(i)
+                    _ui.update { it.copy(preparingNext = false) }     // (it isn't up next any more)
                 }
                 refreshUpNext()
             }
-            if (id == sessionId) { _ui.update { it.copy(preparingNext = false) }; refreshUpNext() }
+            if (id == sessionId) {
+                _ui.update { it.copy(preparingNext = false) }; refreshUpNext()
+                if (upcoming() == 0) skipFailed(if (problem.isEmpty()) "No more songs found for this radio." else "Couldn't get the next song: $problem")
+            }
         }
     }
 
@@ -380,11 +457,13 @@ class Radio(context: Context, private val scope: CoroutineScope) {
 
     /** Learn from what you just did with the previous song, then top up the queue. */
     private fun onTransition(mediaItem: MediaItem?, reason: Int) {
+        val skipped = _ui.value.skipping
+        cancelSkip()
         if (!active) return
         val c = controller ?: return
         val prev = currentId?.let { _items.value[it] }
         val prevIndex = currentIndex
-        val listenedMs = lastPos
+        val listenedMs = if (skipped) skipPos else lastPos      // (you'd had enough when you skipped, not when it was ready)
         currentId = mediaItem?.mediaId
         currentIndex = c.currentMediaItemIndex
         lastPos = 0

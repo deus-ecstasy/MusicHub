@@ -17,6 +17,8 @@ playback and lock-screen controls.
   song or so. Your library's top artists get a small boost.
 - It keeps the next songs downloaded ahead (1–5, set in Settings › Temp folder; 2 by default), so there's
   no silence between songs and quick skips don't leave you waiting. More songs ahead use more space.
+- If you skip before the next song is ready, the player shows it downloading and switches to it as soon
+  as it's done; the current song plays on until then. This works from the lock screen and headphones too.
 - If a pick is already in your MusicHub folder, it plays that copy (no download).
 
 Playing your Library or a playlist works as before (no radio).

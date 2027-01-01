@@ -9,6 +9,7 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.musichub.app.data.ArtStore
+import com.musichub.app.data.Graph
 import com.musichub.app.data.LibTrack
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -120,8 +121,9 @@ class PlayerConnection(private val ctx: Context) {
 
     fun togglePlay() { controller?.let { if (it.isPlaying) it.pause() else { if (it.playbackState == Player.STATE_ENDED) it.seekTo(0); it.prepare(); it.play() } } }
     fun pause() { controller?.pause() }
-    fun next() { controller?.seekToNextMediaItem() }
-    fun previous() { controller?.let { if (it.currentPosition > 3000) it.seekTo(0) else it.seekToPreviousMediaItem() } }
+    /** The next song; if it's still downloading, it plays as soon as it's ready. */
+    fun next() { controller?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() else Graph.radio.skipWhenReady() } }
+    fun previous() { Graph.radio.cancelSkip(); controller?.let { if (it.currentPosition > 3000) it.seekTo(0) else it.seekToPreviousMediaItem() } }
     fun seekTo(ms: Long) { controller?.seekTo(ms); refresh() }
     fun setShuffle(on: Boolean) { controller?.shuffleModeEnabled = on }
     fun cycleRepeat() {

@@ -40,6 +40,9 @@ public:
     void start(const Track& track, const QString& from = {}, const QString& label = {});
     void startSeeded(const Track& first, const QStringList& artists, const QString& label);
     Q_INVOKABLE void stop();
+    /** Skip was pressed but the next song isn't ready: show it downloading and play it as soon as it is. */
+    void skipWhenReady();
+    Q_INVOKABLE void cancelSkip();
     void enqueue(const Track& track);
     void enqueueLibrary(const LibTrack& lib);
     void markKept(const QString& id, const SavedFile& saved);
@@ -64,6 +67,14 @@ private:
     void onTransition(const QString& prevId, const QString& newId, int reason, qint64 prevPos, int prevIndex, int newIndex);
     void insertQueued(const RadioItem& item);
     void setState(const std::function<void()>& change) { change(); emit stateChanged(); }
+
+    /** A song being downloaded for the queue. */
+    struct Fetch { int id = 0; Track track; double progress = 0; QString status; };
+    void fetchStarted(int id, const Track& track);
+    void fetchProgress(int id, double p, const QString& msg);
+    void fetchDone(int id) { fetches_.removeIf([id](const Fetch& f) { return f.id == id; }); emit stateChanged(); }
+    void playIfSkipping();
+    void skipFailed(const QString& why);
 
     Settings* settings_;
     Player* player_;
@@ -91,4 +102,9 @@ private:
     QString status_;
     std::optional<Track> upNext_;
     bool preparingNext_ = false;
+    QList<Fetch> fetches_;             // oldest first
+    int fetchIds_ = 0, fillFetch_ = 0;
+    bool skipping_ = false;            // waiting for the next song to be ready
+    bool skipPaused_ = false;          // the music was already paused when you skipped
+    qint64 skipPos_ = 0;               // how far into the song you were when you skipped
 };

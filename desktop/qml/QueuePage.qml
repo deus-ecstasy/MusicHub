@@ -79,7 +79,8 @@ Rectangle {
                 QRow { Layout.fillWidth: true; visible: page.q.length > 0; entry: page.q[page.cur] || ({}); now: true }
                 Text { text: radio.state.active ? "Next up · radio" : "Next up"; color: Theme.text; font.pixelSize: 17; font.bold: true; Layout.topMargin: 16 }
                 Text { visible: page.upcoming.length === 0
-                       text: radio.state.active ? "Picking the next song…" : "Nothing queued after this song."
+                       text: radio.state.fetching ? "Downloading “" + radio.state.fetching.title + "”…"
+                           : radio.state.active ? "Picking the next song…" : "Nothing queued after this song."
                        color: Theme.muted }
                 Item {
                     Layout.fillWidth: true

@@ -77,6 +77,7 @@ import com.musichub.app.core.Lyrics
 import com.musichub.app.data.ArtStore
 import com.musichub.app.data.Playlists
 import com.musichub.app.playback.PlayerState
+import com.musichub.app.playback.RadioUi
 import com.musichub.app.ui.theme.Accent
 import com.musichub.app.ui.theme.LocalExtra
 import com.musichub.app.ui.theme.MhIcons
@@ -162,6 +163,9 @@ private fun QuickDownloadIcon(vm: AppViewModel, mediaId: String?, size: Dp = 44.
     }
 }
 
+private fun skipStatus(radio: RadioUi) =
+    radio.fetchStatus.ifEmpty { if (radio.fetching == null) "Picking the next song…" else "Getting it ready…" }
+
 // ======================================================================= mini player
 /** Mini player above the tabs: tap for the full player, swipe left/right to skip. */
 @Composable
@@ -170,25 +174,34 @@ fun MiniPlayer(vm: AppViewModel) {
     val radio by vm.radio.ui.collectAsStateWithLifecycle()
     var full by remember { mutableStateOf(false) }
     val loading = radio.loading
+    val skipping = radio.skipping && loading == null      // you skipped, and the next song isn't ready yet
     if (!p.hasMedia && loading == null) return
 
     val cover = rememberCover(p)
     val coverTint = remember(cover) { coverColor(cover) }
     val tint by animateColorAsState(lerp(LocalExtra.current.bar, coverTint, 0.55f), tween(600), label = "mini")
-    Column(Modifier.fillMaxWidth().background(if (loading != null) LocalExtra.current.bar else tint)) {
-        if (loading != null) {
-            // the song you tapped is downloading to the temp folder
-            LinearProgressIndicator(progress = { radio.progress }, modifier = Modifier.fillMaxWidth().height(2.dp),
+    Column(Modifier.fillMaxWidth().background(if (loading != null || skipping) LocalExtra.current.bar else tint)) {
+        if (loading != null || skipping) {
+            // the song you tapped (or skipped to) is downloading to the temp folder
+            val coming = loading ?: radio.fetching
+            LinearProgressIndicator(progress = { if (skipping) radio.fetchProgress else radio.progress }, modifier = Modifier.fillMaxWidth().height(2.dp),
                 drawStopIndicator = {}, gapSize = 0.dp, color = Neon)
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                RemoteArt(loading.thumbUrl.ifEmpty { loading.artworkUrl }, 44.dp, 8.dp)
+            Row(Modifier.fillMaxWidth().clickable(enabled = skipping) { full = true }.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                if (coming == null) PlaceholderArt(44.dp, 8.dp) else RemoteArt(coming.thumbUrl.ifEmpty { coming.artworkUrl }, 44.dp, 8.dp)
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                    Text(loading.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    Text(radio.status.ifEmpty { "Getting your song…" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    if (skipping) Text("Skipping to", color = Neon, style = MaterialTheme.typography.labelSmall)
+                    Text(coming?.title ?: "Next song", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                    Text(if (skipping) skipStatus(radio) else radio.status.ifEmpty { "Getting your song…" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         color = LocalExtra.current.muted, style = MaterialTheme.typography.bodySmall)
                 }
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                IconButton(vm.radio::stop) { Icon(Icons.Filled.Close, "Cancel") }
+                if (skipping) IconButton(vm.player::togglePlay) {      // (the current song plays on until it's ready)
+                    Icon(if (p.isPlaying) MhIcons.Pause else MhIcons.Play, "Play/pause", Modifier.size(22.dp))
+                }
+                IconButton({ if (skipping) vm.radio.cancelSkip() else vm.radio.stop() }) {
+                    Icon(Icons.Filled.Close, if (skipping) "Stay on this song" else "Cancel")
+                }
             }
         } else {
             val progress = if (p.durationMs > 0) p.positionMs.toFloat() / p.durationMs else 0f
@@ -296,7 +309,16 @@ private fun FullPlayer(vm: AppViewModel, onDismiss: () -> Unit) {
                 Text("Hold for format, quality and folder options", color = LocalExtra.current.muted,
                     style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 4.dp))
             }
-            if (radio.active) {
+            if (radio.skipping) {
+                Text("Skipping to ${radio.fetching?.display ?: "the next song"}", fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 12.dp))
+                LinearProgressIndicator(progress = { radio.fetchProgress }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(3.dp),
+                    drawStopIndicator = {}, gapSize = 0.dp, color = Neon)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(skipStatus(radio), color = LocalExtra.current.muted, style = MaterialTheme.typography.bodySmall)
+                    TextButton(vm.radio::cancelSkip) { Text("Cancel") }
+                }
+            } else if (radio.active) {
                 val next = radio.upNext
                 Text(when {
                     next != null && radio.preparingNext && items.values.none { it.track === next } -> "Up next: ${next.display}  (downloading…)"
@@ -330,7 +352,10 @@ private fun FullPlayer(vm: AppViewModel, onDismiss: () -> Unit) {
                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color.White, contentColor = Color.Black)) {
                     Icon(if (p.isPlaying) MhIcons.Pause else MhIcons.Play, "Play/pause", Modifier.size(38.dp))
                 }
-                IconButton(vm.player::next, Modifier.size(56.dp)) { Icon(MhIcons.Next, "Next", Modifier.size(34.dp)) }
+                IconButton(vm.player::next, Modifier.size(56.dp)) {
+                    if (radio.skipping) CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp, color = Color.White)
+                    else Icon(MhIcons.Next, "Next", Modifier.size(34.dp))
+                }
                 IconButton(vm.player::cycleRepeat) {
                     Icon(if (p.repeat == Player.REPEAT_MODE_ONE) MhIcons.RepeatOne else MhIcons.Repeat, "Repeat",
                         tint = if (p.repeat != Player.REPEAT_MODE_OFF) Neon else LocalExtra.current.muted)

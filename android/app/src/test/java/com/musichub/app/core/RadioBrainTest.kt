@@ -1,6 +1,7 @@
 package com.musichub.app.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -8,6 +9,11 @@ import kotlin.random.Random
 
 /** The radio's song picking (pool from Deezer's public API, like the app). */
 class RadioBrainTest {
+    @Test fun aBusyCatalogueIsNotAnEmptyAnswer() {
+        assertTrue(Search.isBusy("""{"error":{"type":"Exception","message":"Quota limit exceeded","code":4}}"""))
+        assertFalse(Search.isBusy("""{"data":[],"total":0}"""))
+    }
+
     private val brain = RadioBrain(Search(null), Random(7))
 
     private fun c(artist: String, title: String, order: Int = 0, rank: Int = 100, source: String = "radio") =

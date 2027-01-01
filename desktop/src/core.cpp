@@ -1,5 +1,6 @@
 #include "core.h"
 
+#include <QThread>
 #include <QCryptographicHash>
 #include <QEventLoop>
 #include <QJsonDocument>
@@ -298,7 +299,16 @@ QByteArray get(const QString& url, const Params& params, int timeoutMs) {
     return body;
 }
 
-QJsonObject getObject(const QString& url, const Params& params) { return QJsonDocument::fromJson(get(url, params)).object(); }
+QJsonObject getObject(const QString& url, const Params& params) {
+    for (int attempt = 1;; ++attempt) {
+        const QJsonObject o = QJsonDocument::fromJson(get(url, params)).object();
+        // Deezer takes about 50 questions in 5 seconds. Past that it answers "Quota limit exceeded" (code 4) with a
+        // normal status, which looks like "nothing found": ask again a little later instead.
+        if (o.value("error").toObject().value("code").toInt() != 4) return o;
+        if (attempt == 4) throw std::runtime_error("The song catalogue is busy. Try again in a moment.");
+        QThread::msleep(1500);
+    }
+}
 QJsonArray getArray(const QString& url, const Params& params) { return QJsonDocument::fromJson(get(url, params)).array(); }
 QByteArray download(const QString& url, int timeoutMs) { return get(url, {}, timeoutMs); }
 }  // namespace Http

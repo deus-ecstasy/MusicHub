@@ -52,6 +52,9 @@ public:
     const QueueItem& at(int i) const { return items_[i]; }
     QString currentId() const { return hasMedia() ? items_[index_].id : QString(); }
     bool ended() const { return ended_; }
+    bool paused() const { return player_.playbackState() == QMediaPlayer::PausedState; }
+    /** Skip to song [i], playing it or leaving it paused. */
+    void jump(int i, bool play) { load(i, play, User); }
 
     void setQueue(const QList<QueueItem>& items, int index, bool shuffle);
     void insert(int pos, const QueueItem& item);
@@ -86,6 +89,8 @@ signals:
     /** The current song changed: radio learns from how the previous one ended. */
     void transitioned(const QString& prevId, const QString& newId, int reason, qint64 prevPositionMs, int prevIndex, int newIndex);
     void message(const QString& text);
+    void nothingNext();      // skip was pressed on the last song (the radio may still be getting the next one)
+    void wentBack();
 
 private:
     void load(int i, bool play, int reason);

@@ -111,7 +111,8 @@ fun QueueScreen(vm: AppViewModel) {
                 QueueHeader("Now playing")
                 queue.getOrNull(current)?.let { QueueRow(it, playing = true, height = rowH, onClick = {}, handle = null) }
                 QueueHeader(if (radio.active) "Next up · radio" else "Next up")
-                if (upcoming.isEmpty()) Text(if (radio.active) "Picking the next song…" else "Nothing queued after this song.",
+                if (upcoming.isEmpty()) Text(radio.fetching?.let { "Downloading “${it.title}”…" }
+                    ?: if (radio.active) "Picking the next song…" else "Nothing queued after this song.",
                     color = LocalExtra.current.muted, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
 
                 var dragFrom by remember { mutableIntStateOf(-1) }

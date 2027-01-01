@@ -86,8 +86,13 @@ Rectangle {
                 Text { text: "Right-click for format, quality and folder"; color: Theme.muted; font.pixelSize: 12 }
             }
             Text {
-                visible: radio.state.active
-                text: radio.state.upNext ? "Up next: " + radio.state.upNext : (radio.state.preparingNext ? "Picking the next song…" : radio.state.status || "")
+                readonly property var coming: radio.state.fetching
+                readonly property string comingName: coming ? (coming.artist ? coming.artist + " - " : "") + coming.title : ""
+                visible: radio.state.active || !!radio.state.skipping
+                text: radio.state.skipping ? "Skipping to " + (comingName || "the next song") + "  ·  " + (radio.state.fetchStatus || "Getting it ready…")
+                    : radio.state.upNext ? "Up next: " + radio.state.upNext
+                    : comingName ? "Up next: " + comingName + "  (downloading…)"
+                    : radio.state.preparingNext ? "Picking the next song…" : radio.state.status || ""
                 color: Theme.muted; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true
             }
         }
